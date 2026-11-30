@@ -90,7 +90,7 @@ For the rare time I want to move a chat by hand, there's `ccdr` (r = resume): pi
 
 ## In scripts
 
-A script can run `ccd -p "..."` like `claude -p`. It starts on the account with the most room, but nothing moves it if it stops at a limit. To try again on another account, set `CCD_SKIP` (empty the first time). ccd then prints which account it used, as `ccd-account=<name>` on stderr. If the call stops at a limit, run it again with `CCD_SKIP=<that name>` (comma-separated as they add up). Those accounts are passed over. If no other account has room, ccd starts nothing and exits with code 75.
+A script can run `ccd -p "..."` like `claude -p`. It starts on the account with the most room, but nothing moves it if it stops at a limit. To try again on another account, set `CCD_SKIP` (empty the first time). ccd then prints which account it used, as `ccd-account=<name>` on stderr. If the call stops at a limit, run it again with `CCD_SKIP=<that name>` (comma-separated as they add up). Those accounts are passed over. With `CCD_SKIP` set, ccd never falls back to your usual login: if no account has room it starts nothing and exits with code 75, and if it can't check any account it exits with code 1.
 
 ## How the move works
 
