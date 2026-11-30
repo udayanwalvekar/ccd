@@ -73,6 +73,9 @@ claude (`ccd --model x`) is never watched: claude is then started the plain way,
 
 Chats start with permission prompts off (claude --dangerously-skip-permissions), so a carried-over chat never sits
 waiting on a question nobody is there to answer.
+Scripts: `ccd -p ...` started by a script is never watched. Set CCD_SKIP (empty the first time) and ccd says which
+account it picked (`ccd-account=<key>` on stderr); if that call stops at a limit, start it again with CCD_SKIP=<key>
+(comma-separated as they add up): those accounts are passed over, and with no other account left ccd exits 75.
 Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts with, [] for Claude Code's own
 permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list).
 """
@@ -81,7 +84,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -3031,6 +3034,12 @@ def main():
     own_words = bool(args)  # anything left is his own for claude (a model, a settings file, a first message…)
     if carry:
         chat = carry_chat(given)
+    # A script that retries a call after it stopped at a limit names the accounts it already tried (CCD_SKIP=key,key):
+    # they are never picked for this start, so the retry can't land on the same full account (a limit on one model
+    # can hide in the figures). Set at all, even empty, it also says which account was picked: `ccd-account=<key>` on
+    # stderr, which the script passes back in CCD_SKIP if this try stops at a limit too.
+    script = 'CCD_SKIP' in os.environ
+    skip = {k.strip() for k in (os.environ.get('CCD_SKIP') or '').split(',') if k.strip()}
     accts = accounts()
     if want:
         accts = [a for a in accts if a.get('plan') == want]
@@ -3050,7 +3059,7 @@ def main():
         finally:
             pool.shutdown(wait=not menu, cancel_futures=True)  # with the list up, Ctrl-C must not wait for slow checks
         checking = False
-        ok = [a for a in accts if 'five' in a and not a['blocked']]
+        ok = [a for a in accts if 'five' in a and not a['blocked'] and a['key'] not in skip]
         if carry:
             ok = elsewhere(ok, accts, chat)
         if menu and ok:
@@ -3087,6 +3096,10 @@ def main():
     env = dict(os.environ)
     if not ok and want:
         sys.exit('ccd: no $%d account has room right now (checked: %s)' % (want, ', '.join(a['label'] for a in accts)))
+    if not ok and skip:  # a retry: starting on the usual login could be the very account that just stopped
+        print('ccd: no other account has room (already tried: %s). Nothing started.' % ', '.join(sorted(skip)),
+              file=sys.stderr)
+        sys.exit(75)
     if not ok:
         if any('five' in a for a in accts):
             print('ccd: every account is at its limit; starting with your usual login', file=sys.stderr)
@@ -3102,6 +3115,9 @@ def main():
         else:
             env['CLAUDE_CODE_OAUTH_TOKEN'] = pick['token']
         print('ccd: using %s (%s)' % (pick['label'], how_full(pick)), file=sys.stderr)
+    if script:
+        print('ccd-account=%s' % env.get('CCD_ACCOUNT', 'main' if 'CLAUDE_CODE_OAUTH_TOKEN' not in env else 'given'),
+              file=sys.stderr)
     if os.environ.get('CCD_DRY_RUN'):
         print('ccd: dry run, token source = %s' % ('your Claude Code login' if 'CLAUDE_CODE_OAUTH_TOKEN' not in env else 'an added account'),
               file=sys.stderr)

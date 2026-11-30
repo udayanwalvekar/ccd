@@ -73,6 +73,39 @@ def picked(call):
     return call.args[2].get('CCD_ACCOUNT')
 
 
+class ScriptSkip(unittest.TestCase):
+    """CCD_SKIP: a script retrying a call that stopped at a limit never lands on an account it already tried."""
+    MIX = [acct('team100', 100, five=0.05), acct('a200', 200, five=0.70), acct('b200', 200, five=0.10, week=0.30)]
+
+    def run_skip(self, value, accts=None):
+        with mock.patch.dict(os.environ, {'CCD_SKIP': value}):
+            return run(['-p', 'hi'], accts or self.MIX)
+
+    def test_first_try_says_which_account(self):
+        call, code, err = self.run_skip('')
+        self.assertEqual(picked(call), 'team100')
+        self.assertIn('ccd-account=team100', err)
+
+    def test_retry_skips_the_account_that_stopped(self):
+        call, code, err = self.run_skip('team100')
+        self.assertEqual(picked(call), 'b200')
+        self.assertIn('ccd-account=b200', err)
+
+    def test_retry_skips_every_listed_account(self):
+        call, code, err = self.run_skip('team100, b200')
+        self.assertEqual(picked(call), 'a200')
+
+    def test_no_account_left_starts_nothing(self):
+        call, code, err = self.run_skip('team100,a200,b200')
+        self.assertIsNone(call)
+        self.assertEqual(code, 75)
+        self.assertIn('no other account has room', err)
+
+    def test_without_ccd_skip_nothing_extra_is_said(self):
+        call, code, err = run(['-p', 'hi'], self.MIX)
+        self.assertNotIn('ccd-account=', err)
+
+
 class PlanFilter(unittest.TestCase):
     MIX = [acct('team100', 100, five=0.05), acct('a200', 200, five=0.70), acct('b200', 200, five=0.10, week=0.30)]
 
