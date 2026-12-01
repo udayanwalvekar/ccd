@@ -10,7 +10,8 @@ src = open('ccd.sh.in').read()
 prog = open('ccd').read().split('\n', 1)[1].rstrip('\n')  # without its first line: the installer writes its own
 assert src.count('@@PROGRAM@@') == 1 and src.count('@@PLUGIN@@') == 1
 blocks = []
-for path in ('usage/.claude-plugin/plugin.json', 'usage/hooks/hooks.json', 'usage/hooks/register.tsx'):
+for path in ('usage/.claude-plugin/plugin.json', 'usage/hooks/hooks.json', 'usage/hooks/register.tsx',
+             'usage/types/index.d.ts'):
     text = open(path).read().rstrip('\n')
     assert 'CCD_FILE_END' not in text, path + ' contains the end marker'
     blocks.append('cat > "${PLUGIN}.new/%s" <<\'CCD_FILE_END\'\n%s\nCCD_FILE_END' % (path, text))

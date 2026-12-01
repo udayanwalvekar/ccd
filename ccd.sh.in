@@ -61,7 +61,7 @@ chmod 755 "${SHARE}/ccd.new"
 PLUGIN="${SHARE}/claude"
 {
 rm -rf "${PLUGIN}.new" "${PLUGIN}.old"
-mkdir -p "${PLUGIN}.new/.claude-plugin" "${PLUGIN}.new/usage/.claude-plugin" "${PLUGIN}.new/usage/hooks"
+mkdir -p "${PLUGIN}.new/.claude-plugin" "${PLUGIN}.new/usage/.claude-plugin" "${PLUGIN}.new/usage/hooks" "${PLUGIN}.new/usage/types"
 printf '%s\n' '{ "name": "ccd", "owner": { "name": "ccd" }, "plugins": [ { "name": "usage", "source": "./usage", "description": "/usage: every account ccd knows, with its 5-hour and weekly limits" } ] }' \
   > "${PLUGIN}.new/.claude-plugin/marketplace.json"
 @@PLUGIN@@

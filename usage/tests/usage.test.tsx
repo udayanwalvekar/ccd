@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 const now = Math.floor(Date.now() / 1000)
 const USAGE = { command: 'usage', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } } as const
+const TURN = { text: 'hi', turnId: 't1' }
 const ran = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 const ACCOUNTS = {
   active: null,
@@ -97,4 +98,51 @@ test('/usage draws a name holding ": " or " · " whole, with its badge and bars'
   expect((await ui.find({ type: 'Text', text: / in use / }))?.text).toBe(' in use ')
   expect((await ui.find({ type: 'Text', text: /^40%$/ }))?.text).toBe('40%')
   await ui.unmount()
+})
+
+test('/usage typed while a turn runs opens a panel instead of text nobody would see', async ($, on) => {
+  let opened: unknown
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('ui.open', (_, e) => { opened = e; return { value: { isPlaced: true } } })
+  on('process.run', () => ran(JSON.stringify(ACCOUNTS)))
+  on('session.authorize', () => ({ deny: 'not signed in' }))
+  on('command.run', () => ({ text: 'BUILT-IN' }))
+  await $.turn.start(TURN)
+  const out = await $.command.run(USAGE)
+  expect(out.text).toBeUndefined() // nothing in the transcript, nothing for the model
+  expect(opened).toMatchObject({ id: 'usage', focus: true, closeOnEscape: true })
+  const ui = await $.ui.mount({
+    plugin: 'usage', surface: 'terminal', component: 'Pane', requestId: 'usage',
+    props: { title: 'Claude usage', isFocused: true, bodyColumns: 90, placement: 'inline', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  })
+  expect((await ui.find({ type: 'Text', text: /Claude usage/ }))?.text).toContain('Claude usage')
+  expect((await ui.find({ type: 'Text', text: /^Work/ }))?.text).toBe('Work ($100)')
+  expect((await ui.find({ type: 'Text', text: /^62%$/ }))?.text).toBe('62%')
+  await ui.unmount()
+})
+
+test('/usage while a turn runs, with no room for a panel, hands over to the built-in', async ($, on) => {
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'no-surface' } }))
+  on('command.run', () => ({ text: 'BUILT-IN' }))
+  await $.turn.start(TURN)
+  expect((await $.command.run(USAGE)).text).toBe('BUILT-IN')
+})
+
+test('/usage after the turn has ended prints its card in the chat again', async ($, on) => {
+  let opened = false
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('turn.complete', () => ({ text: 'done' }))
+  on('ui.open', () => { opened = true; return { value: { isPlaced: true } } })
+  on('process.run', () => ran(JSON.stringify({ ...ACCOUNTS, main: { key: 'main', label: 'Your Claude Code login', five: 0.1 } })))
+  on('command.run', () => ({ text: 'BUILT-IN' }))
+  await $.turn.start(TURN)
+  await $.turn.start({ text: '', turnId: 's1', agentId: 'helper' })
+  await $.turn.complete({ answer: 'sub done', durationMs: 5, isAborted: false, turnId: 's1', agentId: 'helper', reason: 'answer' })
+  expect((await $.command.run(USAGE)).text).toBeUndefined() // a helper's end is not the turn's end
+  await $.turn.complete({ answer: '', durationMs: 9, isAborted: true, turnId: 't1', reason: 'aborted' })
+  opened = false
+  const out = await $.command.run(USAGE)
+  expect(out.text).toContain('Claude usage')
+  expect(opened).toBe(false)
 })

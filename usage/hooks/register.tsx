@@ -150,14 +150,14 @@ async function collect($: EngineInterface): Promise<{ rows: Row[]; checked: stri
   } else if (backups.active) {
     rows.push({ label: LOGIN, inUse: false, error: "its login isn't readable from the keychain" })
   } else {
-    const auth = await $.session.authorize()
+    const auth = await $.session.authorize().catch(() => undefined)
     const res = auth
       ? await $.http.fetch(API, {
           method: 'POST',
           auth: auth.handle,
           headers: { 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
           body: PING,
-        })
+        }).catch(() => undefined)
       : undefined
     rows.push(
       res && res.headers['anthropic-ratelimit-unified-status'] !== undefined
@@ -244,80 +244,136 @@ function advice(accounts: Account[]) {
   return { text: `Switch soon: ${best.label} has the most room left (${worst(best)}% used).`, hot: true }
 }
 
+type Els = ReturnType<EngineInterface['ui']['resolve']>
+
+// The whole screen: the advice line, then a box per account with its bars. `compact` (the panel) draws each bar one
+// row tall and leaves out the blank rows, so it fits above the prompt.
+function card(els: Els, data: { checked: string; accounts: Account[] }, cols: number, compact: boolean) {
+  const { Box, Text } = els
+  // Bar width in cells. The panel can sit docked beside the transcript, 30-odd columns wide: its box then fills it.
+  const W = compact ? Math.max(16, Math.min(76, cols - 8)) : Math.max(24, Math.min(76, cols - 12))
+  const narrow = compact && W < 60 // too narrow for the account ID and the long words
+  const tip = (p: number) => at(Math.max(p, 1) / 100)
+  const gap = compact ? 0 : 1
+
+  // One row of a bar: gradient runs, a fractional tip, then the track.
+  const row = (p: number, k: string) => {
+    const cells = (Math.min(p, 100) / 100) * W
+    const full = Math.floor(cells)
+    const part = EIGHTHS[Math.floor((cells - full) * 8)] ?? ''
+    const runs: { color: string; n: number }[] = []
+    for (let i = 0; i < full; i++) {
+      const color = at(Math.floor((i / W) * SHADES) / (SHADES - 1))
+      const last = runs[runs.length - 1]
+      if (last && last.color === color) last.n++
+      else runs.push({ color, n: 1 })
+    }
+    return (
+      <Box key={k} flexDirection="row">
+        {runs.map(r => <Text color={r.color}>{'█'.repeat(r.n)}</Text>)}
+        {part ? <Text color={tip(p)} backgroundColor={TRACK}>{part}</Text> : null}
+        <Text color={TRACK}>{'█'.repeat(Math.max(0, W - full - (part ? 1 : 0)))}</Text>
+      </Box>
+    )
+  }
+
+  const gauge = (l: Limit, k: string) => (
+    <Box key={k} flexDirection="column" marginTop={gap}>
+      {narrow
+        ? <Box flexDirection="row" width={W} justifyContent="space-between">
+            <Box flexDirection="row">
+              <Text>{l.name.replace(/ limit$/, '') + '  '}</Text>
+              <Text bold color={tip(l.p)}>{`${l.p}%`}</Text>
+            </Box>
+            <Text dimColor>{l.reset.replace(/^resets in /, '')}</Text>
+          </Box>
+        : <Box flexDirection="row" width={W} justifyContent="space-between">
+            <Text>{l.name}</Text>
+            <Box flexDirection="row">
+              <Text bold color={tip(l.p)}>{`${l.p}%`}</Text>
+              <Text dimColor>{`  ·  ${l.reset}`}</Text>
+            </Box>
+          </Box>}
+      {row(l.p, k + 'a')}
+      {compact ? null : row(l.p, k + 'b')}
+    </Box>
+  )
+
+  const tip0 = advice(data.accounts)
+  return (
+    <Box flexDirection="column" paddingY={gap} paddingX={1}>
+      <Box flexDirection={narrow ? 'column' : 'row'} width={W + 6} justifyContent="space-between">
+        <Text bold color="claude">{'✦  Claude usage'}</Text>
+        <Text dimColor>{(narrow ? '   ' : '') + `checked ${data.checked}`}</Text>
+      </Box>
+      <Box marginTop={gap}>
+        <Text color={tip0.hot ? STOPS_HOT : STOPS_COOL}>{tip0.text}</Text>
+      </Box>
+      {data.accounts.map((a, i) => (
+        <Box key={'acct' + i} flexDirection="column" marginTop={gap} paddingX={2} paddingBottom={gap}
+             borderStyle="round" borderColor={a.inUse ? STOPS_COOL : TRACK} width={W + 6}>
+          <Box flexDirection="row" marginTop={gap} height={compact ? 1 : undefined}>
+            <Text bold wrap="truncate-end">{a.label}</Text>
+            {a.detail && !narrow ? <Text dimColor wrap="truncate-end">{'   ' + a.detail}</Text> : null}
+            {a.inUse ? <Text>{'   '}</Text> : null}
+            {a.inUse ? <Text color="#0b1220" backgroundColor={STOPS_COOL} bold>{' in use '}</Text> : null}
+          </Box>
+          {a.error
+            ? <Box marginTop={gap}><Text dimColor>{"Couldn't check: " + a.error}</Text></Box>
+            : a.limits.map((l, j) => gauge(l, `g${i}-${j}`))}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+const PANE = 'usage'
+const SHOWN = { plugin: 'usage', key: 'shown' } as const // what the panel draws: asText's text, '' while checking
+
 export const register: Register = on => {
+  // Whether the main conversation's turn is running now. (The session's own state reads busy while any command
+  // runs, so it can't tell.) A subagent's turns don't count.
+  let turning = false
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) turning = true
+    return next(e)
+  })
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined) turning = false
+    return next(e)
+  })
+
   // Answering without next() replaces the built-in /usage; on failure the built-in runs.
-  on('command.run', { command: 'usage' }, async ($, e, next) =>
-    collect($).then(r => ({ text: asText(r) })).catch(() => next(e)))
+  on('command.run', { command: 'usage' }, async ($, e, next) => {
+    let opened = false
+    try {
+      if (!turning) return { text: asText(await collect($)) }
+      // While a turn runs, a command's text goes only to the model, so nothing would show: like the built-in,
+      // open a panel over the prompt instead (Esc closes it), and leave the transcript and the model out of it.
+      await $.state.set(SHOWN, '')
+      opened = (await $.ui.open({ id: PANE, title: 'Claude usage', focus: true, closeOnEscape: true })).isPlaced
+      if (!opened) return next(e)
+      await $.state.set(SHOWN, asText(await collect($)))
+      return {}
+    } catch {
+      if (opened) await $.ui.close({ id: PANE }).catch(() => undefined)
+      return next(e)
+    }
+  })
 
   on('ui.render', { component: 'CommandOutput', props: { command: 'usage' } }, async ($, e, next) => {
     const data = parse(e.props.text)
     if (!data) return next(e)
-    const { Box, Text } = $.ui.resolve(e)
-    const cols = e.viewport?.columns ?? 100
-    const W = Math.max(24, Math.min(76, cols - 12)) // bar width in cells
-    const tip = (p: number) => at(Math.max(p, 1) / 100)
+    return card($.ui.resolve(e), data, e.viewport?.columns ?? 100, false)
+  })
 
-    // One row of a bar: gradient runs, a fractional tip, then the track.
-    const row = (p: number, k: string) => {
-      const cells = (Math.min(p, 100) / 100) * W
-      const full = Math.floor(cells)
-      const part = EIGHTHS[Math.floor((cells - full) * 8)] ?? ''
-      const runs: { color: string; n: number }[] = []
-      for (let i = 0; i < full; i++) {
-        const color = at(Math.floor((i / W) * SHADES) / (SHADES - 1))
-        const last = runs[runs.length - 1]
-        if (last && last.color === color) last.n++
-        else runs.push({ color, n: 1 })
-      }
-      return (
-        <Box key={k} flexDirection="row">
-          {runs.map(r => <Text color={r.color}>{'█'.repeat(r.n)}</Text>)}
-          {part ? <Text color={tip(p)} backgroundColor={TRACK}>{part}</Text> : null}
-          <Text color={TRACK}>{'█'.repeat(Math.max(0, W - full - (part ? 1 : 0)))}</Text>
-        </Box>
-      )
-    }
-
-    const gauge = (l: Limit, k: string) => (
-      <Box key={k} flexDirection="column" marginTop={1}>
-        <Box flexDirection="row" width={W} justifyContent="space-between">
-          <Text>{l.name}</Text>
-          <Box flexDirection="row">
-            <Text bold color={tip(l.p)}>{`${l.p}%`}</Text>
-            <Text dimColor>{`  ·  ${l.reset}`}</Text>
-          </Box>
-        </Box>
-        {row(l.p, k + 'a')}
-        {row(l.p, k + 'b')}
-      </Box>
-    )
-
-    const tip0 = advice(data.accounts)
-    return (
-      <Box flexDirection="column" paddingY={1} paddingX={1}>
-        <Box flexDirection="row" width={W + 6} justifyContent="space-between">
-          <Text bold color="claude">{'✦  Claude usage'}</Text>
-          <Text dimColor>{`checked ${data.checked}`}</Text>
-        </Box>
-        <Box marginTop={1}>
-          <Text color={tip0.hot ? STOPS_HOT : STOPS_COOL}>{tip0.text}</Text>
-        </Box>
-        {data.accounts.map((a, i) => (
-          <Box key={'acct' + i} flexDirection="column" marginTop={1} paddingX={2} paddingBottom={1}
-               borderStyle="round" borderColor={a.inUse ? STOPS_COOL : TRACK} width={W + 6}>
-            <Box flexDirection="row" marginTop={1}>
-              <Text bold>{a.label}</Text>
-              {a.detail ? <Text dimColor>{'   ' + a.detail}</Text> : null}
-              {a.inUse ? <Text>{'   '}</Text> : null}
-              {a.inUse ? <Text color="#0b1220" backgroundColor={STOPS_COOL} bold>{' in use '}</Text> : null}
-            </Box>
-            {a.error
-              ? <Box marginTop={1}><Text dimColor>{"Couldn't check: " + a.error}</Text></Box>
-              : a.limits.map((l, j) => gauge(l, `g${i}-${j}`))}
-          </Box>
-        ))}
-      </Box>
-    )
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const els = $.ui.resolve(e)
+    const { Box, Text } = els
+    const { value = '' } = await $.state.get(SHOWN)
+    const data = value ? parse(value) : null
+    if (!data) return <Box paddingX={1}><Text dimColor>Checking your accounts…</Text></Box>
+    return card(els, data, e.props.bodyColumns, true)
   })
 }
 

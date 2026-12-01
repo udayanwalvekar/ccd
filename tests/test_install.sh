@@ -44,6 +44,7 @@ v="$(run "$H" "$H/.local/bin/cx" --version)" || true; [ "${v%% *}" = "cx" ] && o
 P="$H/.local/share/ccd/claude"
 cmp -s "$P/usage/hooks/register.tsx" usage/hooks/register.tsx && cmp -s "$P/usage/.claude-plugin/plugin.json" usage/.claude-plugin/plugin.json \
   && cmp -s "$P/usage/hooks/hooks.json" usage/hooks/hooks.json \
+  && cmp -s "$P/usage/types/index.d.ts" usage/types/index.d.ts \
   && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["name"]=="ccd" and m["plugins"][0]["source"]=="./usage"' "$P/.claude-plugin/marketplace.json" \
   && ok "the /usage plugin is written whole, next to the program" || bad "plugin files: $(ls -R "$P" 2>&1)"
 [ ! -e "$P.new" ] && [ ! -e "$P.old" ] && ok "...with nothing left over" || bad "left over: $(ls "$H/.local/share/ccd")"
