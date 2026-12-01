@@ -4,6 +4,7 @@
 #
 # What it does: puts ccd, ccdm and ccdr (and cx, cxm and cxr, the same for Codex) on this Mac (the program goes
 # in ~/.local/share/ccd, the commands in a folder already on your PATH), then opens a short welcome that offers to add your other Claude accounts.
+# It also adds a /usage screen to Claude Code that shows every account (a plugin; ccd uninstall removes it too).
 # Nothing is downloaded: the program is inside this file. Changes nothing else.
 # Remove it all again with:   ccd uninstall
 set -euo pipefail
@@ -54,7 +55,21 @@ CCD_PROGRAM_END
 chmod 755 "${SHARE}/ccd.new"
 "${SHARE}/ccd.new" --version >/dev/null 2>&1 </dev/null \
   || { rm -f "${SHARE}/ccd.new"; fail "ccd didn't start with ${PY}; nothing was changed"; }
+# The /usage screen for Claude Code: a plugin (marketplace "ccd", plugin "usage") that ccd switches on at the next
+# chat start typed in a terminal. Written whole into a new folder, swapped in next to the program.
+# One { } group, so a file cut short anywhere in here fails as a whole before anything is replaced.
+PLUGIN="${SHARE}/claude"
+{
+rm -rf "${PLUGIN}.new" "${PLUGIN}.old"
+mkdir -p "${PLUGIN}.new/.claude-plugin" "${PLUGIN}.new/usage/.claude-plugin" "${PLUGIN}.new/usage/hooks"
+printf '%s\n' '{ "name": "ccd", "owner": { "name": "ccd" }, "plugins": [ { "name": "usage", "source": "./usage", "description": "/usage: every account ccd knows, with its 5-hour and weekly limits" } ] }' \
+  > "${PLUGIN}.new/.claude-plugin/marketplace.json"
+@@PLUGIN@@
 mv -f "${SHARE}/ccd.new" "${SHARE}/ccd"
+if [ -d "$PLUGIN" ]; then mv "$PLUGIN" "${PLUGIN}.old"; fi
+mv "${PLUGIN}.new" "$PLUGIN"
+rm -rf "${PLUGIN}.old"
+}
 # ccd updating itself in the background: the program only. It runs with whatever PATH started the chat (a bot,
 # a launchd job), so the links and the shell's settings, set up by the person, are never touched from here.
 if [ -n "${CCD_PROGRAM_ONLY:-}" ]; then

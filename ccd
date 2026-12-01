@@ -9,6 +9,7 @@ another of your accounts by itself when the one it is on runs out.
   ccdr            reopen a chat on another account, e.g. one that stopped at its limit (r = resume)
   ccd add         add another of your accounts
   ccd accounts    every account with its 5-hour and weekly limits
+  /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage)
   ccd remove X    forget an account
   ccd 200 / 100   only accounts on that plan ($ a month)
   ccd update      get the newest ccd now (it also updates itself once a day; your accounts stay)
@@ -38,7 +39,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1648,7 +1649,9 @@ def cmd_setup(args):
         ask = Ask()
     except (OSError, termios.error):
         PLAIN = True  # an agent or a script installed it: plain lines, no questions
+        shown = usage_screen()
         print('\n'.join(paint(l, 100) for l in [[('ccd %s is installed.' % VERSION, '')], []] + how_to(100)
+                        + ([[('/usage in Claude Code now shows all your accounts.', '')]] if shown else [])
                         + [[('Add your other Claude accounts with: ccd add (it needs a terminal and a browser sign-in)', '')]]))
         return 0
     try:
@@ -1692,6 +1695,8 @@ def cmd_setup(args):
                     cx_add_here(ask)
                 except KeyboardInterrupt:
                     ask.say([[]])
+        if usage_screen():
+            ask.say([[], [('  ✓ ', teal), ('/usage in Claude Code now shows all your accounts', '')]])
         ask.say([[], [('  ✦ ', teal), ('ccd', teal + ';1'), ('  v%s is ready' % VERSION, dim)], []] + how_to(cols))
         return 0
     finally:
@@ -1729,8 +1734,9 @@ def cmd_uninstall(args):
                     break
             except subprocess.SubprocessError:
                 break
+    usage_screen_off()
     for name in ('config.json', 'tokens.json', 'moves.log', 'config.json.tmp', 'tokens.json.tmp',
-                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names'):
+                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen'):
         try:
             os.unlink(os.path.join(HOME, name))
         except OSError:
@@ -1757,7 +1763,7 @@ def cmd_uninstall(args):
         os.rmdir(HOME)
     except OSError:
         pass
-    print('ccd: removed. Your chats, your Claude Code login and your Codex folders are untouched.')
+    print('ccd: removed, with its /usage screen. Your chats, your Claude Code login and your Codex folders are untouched.')
     return 0
 
 
@@ -1850,6 +1856,92 @@ def add_names():
                 line += ' Your %s has its own cx, which wins: remove it to use this one.' % rc
                 break
         print(line, file=sys.stderr)
+
+
+PLUGIN_DIR = os.path.expanduser('~/.local/share/ccd/claude')  # ccd.sh writes the /usage plugin here (marketplace "ccd")
+USAGE_SET = os.path.join(HOME, 'usage-screen')  # the /usage version last switched on in Claude Code, or "off"
+
+
+def claude_plugin(*words):
+    try:
+        return subprocess.run([CLAUDE, 'plugin'] + list(words), capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def claude_listed(*words):
+    """`claude plugin [marketplace] list --json` as {id or name: entry}, or None when Claude Code doesn't answer."""
+    r = claude_plugin(*(words + ('list', '--json')))
+    try:
+        return {e.get('id') or e.get('name'): e for e in json.loads(r.stdout)} if r and r.returncode == 0 else None
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def ours(market):
+    return bool(market) and os.path.realpath(market.get('path') or '') == os.path.realpath(PLUGIN_DIR)
+
+
+def usage_screen():
+    """/usage in Claude Code shows every account with its 5-hour and weekly limits: the plugin usage@ccd, which comes
+    inside ccd (ccd.sh writes it to PLUGIN_DIR). It is switched on here, once for each new version of it, at install
+    and on a chat start typed in a terminal (a background update can't: it may run from a bot), before claude starts,
+    so the chat starting now has it. About a second, once. Someone who removed it (`claude plugin uninstall
+    usage@ccd`) keeps it removed. Off: "usage_screen": false in the settings. True when it was switched on just now,
+    for the first time."""
+    if settings().get('usage_screen', True) is False:
+        return False
+    try:
+        with open(os.path.join(PLUGIN_DIR, 'usage', '.claude-plugin', 'plugin.json')) as f:
+            want = json.load(f)['version']
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    try:
+        with open(USAGE_SET) as f:
+            done = f.read().strip()
+    except OSError:
+        done = ''
+    if done in (want, 'off'):
+        return False
+    have, markets = claude_listed(), claude_listed('marketplace')
+    if have is None or markets is None:
+        return False  # no Claude Code that answers: tried again at the next start
+    if markets.get('ccd') and not ours(markets['ccd']):
+        return False  # someone else's marketplace is called ccd: left alone
+
+    def keep(what):
+        try:
+            os.makedirs(HOME, mode=0o700, exist_ok=True)
+            with open(USAGE_SET, 'w') as f:
+                f.write(what + '\n')
+        except OSError:
+            pass
+    mine = have.get('usage@ccd')
+    if done and not mine:  # switched on before, gone now: they removed it
+        keep('off')
+        return False
+    if markets.get('ccd'):
+        claude_plugin('marketplace', 'update', 'ccd')
+    else:
+        claude_plugin('marketplace', 'add', PLUGIN_DIR)
+    if mine:
+        claude_plugin('update', 'usage@ccd')
+    else:
+        claude_plugin('install', 'usage@ccd', '--scope', 'user')
+    if ((claude_listed() or {}).get('usage@ccd') or {}).get('version') != want:
+        return False  # tried again at the next start
+    keep(want)
+    return not done
+
+
+def usage_screen_off():
+    """For ccd uninstall: take the /usage plugin and its marketplace out of Claude Code, only if they are ccd's."""
+    if not ours((claude_listed('marketplace') or {}).get('ccd')):
+        return
+    if 'usage@ccd' in (claude_listed() or {}):
+        claude_plugin('uninstall', 'usage@ccd')
+    claude_plugin('marketplace', 'remove', 'ccd')
 
 
 def self_update():
@@ -2969,6 +3061,9 @@ def main():
     if args[:1] and args[0] in COMMANDS:
         sys.exit(COMMANDS[args[0]](args[1:]) or 0)
     self_update()  # only chat starts: ccd's own commands (version, update, uninstall…) returned above
+    if (os.path.realpath(__file__) == os.path.realpath(PROGRAM) and sys.stdin.isatty() and sys.stderr.isatty()
+            and usage_screen()):
+        print('ccd: /usage in Claude Code now shows all your accounts.', file=sys.stderr)
     if called == 'ccdm':  # the same program under its other names
         args = ['--pick'] + args
     elif called == 'ccdr':

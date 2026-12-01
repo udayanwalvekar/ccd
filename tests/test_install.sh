@@ -41,6 +41,13 @@ v="$(run "$H" "$H/.local/bin/cx" help)" || true; grep -q "ccd for Codex" <<<"$v"
   && ok "cx help answers" || bad "cx help: $v"
 v="$(run "$H" "$H/.local/bin/cx" --version)" || true; [ "${v%% *}" = "cx" ] && ok "cx --version says cx" || bad "cx --version: $v"
 
+P="$H/.local/share/ccd/claude"
+cmp -s "$P/usage/hooks/register.tsx" usage/hooks/register.tsx && cmp -s "$P/usage/.claude-plugin/plugin.json" usage/.claude-plugin/plugin.json \
+  && cmp -s "$P/usage/hooks/hooks.json" usage/hooks/hooks.json \
+  && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["name"]=="ccd" and m["plugins"][0]["source"]=="./usage"' "$P/.claude-plugin/marketplace.json" \
+  && ok "the /usage plugin is written whole, next to the program" || bad "plugin files: $(ls -R "$P" 2>&1)"
+[ ! -e "$P.new" ] && [ ! -e "$P.old" ] && ok "...with nothing left over" || bad "left over: $(ls "$H/.local/share/ccd")"
+
 H="$(fresh piped)"
 out="$(run "$H" bash -c "cat '$PWD/ccd.sh' | bash; echo AFTER")" || true
 grep -q AFTER <<<"$out" && [ -x "$H/.local/share/ccd/ccd" ] && ok "cat ccd.sh | bash installs and the shell carries on" \
@@ -78,6 +85,16 @@ head -c 40000 ccd.sh > "$ROOT/cut.sh"
 if run "$H" bash "$ROOT/cut.sh" >/dev/null; then bad "a cut-short file said it worked"; else ok "a cut-short file fails"; fi
 [ -n "$before" ] && [ "$(shasum "$H/.local/share/ccd/ccd")" = "$before" ] && ok "...and changes nothing" || bad "a cut-short file changed ccd"
 
+H="$(fresh cut-plugin)"
+run "$H" bash "$PWD/ccd.sh" >/dev/null || true
+printf '// old\n' > "$H/.local/share/ccd/claude/usage/hooks/register.tsx"
+before="$(shasum "$H/.local/share/ccd/ccd" "$H/.local/share/ccd/claude/usage/hooks/register.tsx" 2>/dev/null || true)"
+n="$(grep -b -m1 '^const STOPS = ' ccd.sh | cut -d: -f1)"
+head -c "$n" ccd.sh > "$ROOT/cut-plugin.sh"
+if run "$H" bash "$ROOT/cut-plugin.sh" >/dev/null; then bad "a file cut inside the plugin said it worked"; else ok "a file cut inside the plugin fails"; fi
+[ "$(shasum "$H/.local/share/ccd/ccd" "$H/.local/share/ccd/claude/usage/hooks/register.tsx")" = "$before" ] \
+  && ok "...and changes neither the program nor the plugin" || bad "a file cut inside the plugin changed something"
+
 # ccd updating itself in the background runs with whatever PATH started the chat (a bot, a launchd job): it
 # replaces the program and never touches the links or the shell's settings.
 H="$(fresh program-only)"
@@ -91,5 +108,7 @@ v="$("$H/.local/share/ccd/ccd" --version 2>/dev/null </dev/null || true)"
 [ "$code" = 0 ] && [ "${v#ccd }" != "$v" ] && ok "a background update replaces the program ($v)" || bad "program-only: $code $v $out"
 cmp -s "$H/.zshrc" "$ROOT/zshrc-before" && [ ! -e "$H/.local/bin/ccdm" ] \
   && ok "...and leaves the links and the shell settings alone" || bad "program-only touched links or .zshrc: $(cat "$H/.zshrc")"
+cmp -s "$H/.local/share/ccd/claude/usage/hooks/register.tsx" usage/hooks/register.tsx \
+  && ok "...and brings the new /usage plugin files" || bad "program-only: plugin files not updated"
 
 exit "$FAILED"

@@ -23,6 +23,7 @@ It also gives you a bunch of customisations, listed below.
 | `ccdr` | Shows your recent chats. You pick a chat, then an account, and it carries on there. |
 | `ccd 200` | Only uses your $200 accounts. `ccd 100` only uses your $100 ones. Works with `ccdm` and `ccdr` too. |
 | `ccd accounts` | Shows how much is left on every account. |
+| `/usage` | Inside Claude Code: all your accounts and how much is left on each, as bars. ccd adds it for you. |
 | `ccd add` | Adds another account. |
 | `ccd remove <name>` | Forgets an account. |
 | `ccd update` | Gets the newest ccd right now. You rarely need it: ccd updates itself (see below). Your accounts stay. |

@@ -1,0 +1,1 @@
+{ "name": "usage", "version": "1.0.2", "description": "/usage: the 5-hour and weekly limits of every account ccd knows, as bars", "network": { "hosts": ["api.anthropic.com"] } }

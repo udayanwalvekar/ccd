@@ -4,6 +4,7 @@
 #
 # What it does: puts ccd, ccdm and ccdr (and cx, cxm and cxr, the same for Codex) on this Mac (the program goes
 # in ~/.local/share/ccd, the commands in a folder already on your PATH), then opens a short welcome that offers to add your other Claude accounts.
+# It also adds a /usage screen to Claude Code that shows every account (a plugin; ccd uninstall removes it too).
 # Nothing is downloaded: the program is inside this file. Changes nothing else.
 # Remove it all again with:   ccd uninstall
 set -euo pipefail
@@ -56,6 +57,7 @@ another of your accounts by itself when the one it is on runs out.
   ccdr            reopen a chat on another account, e.g. one that stopped at its limit (r = resume)
   ccd add         add another of your accounts
   ccd accounts    every account with its 5-hour and weekly limits
+  /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage)
   ccd remove X    forget an account
   ccd 200 / 100   only accounts on that plan ($ a month)
   ccd update      get the newest ccd now (it also updates itself once a day; your accounts stay)
@@ -85,7 +87,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1695,7 +1697,9 @@ def cmd_setup(args):
         ask = Ask()
     except (OSError, termios.error):
         PLAIN = True  # an agent or a script installed it: plain lines, no questions
+        shown = usage_screen()
         print('\n'.join(paint(l, 100) for l in [[('ccd %s is installed.' % VERSION, '')], []] + how_to(100)
+                        + ([[('/usage in Claude Code now shows all your accounts.', '')]] if shown else [])
                         + [[('Add your other Claude accounts with: ccd add (it needs a terminal and a browser sign-in)', '')]]))
         return 0
     try:
@@ -1739,6 +1743,8 @@ def cmd_setup(args):
                     cx_add_here(ask)
                 except KeyboardInterrupt:
                     ask.say([[]])
+        if usage_screen():
+            ask.say([[], [('  ✓ ', teal), ('/usage in Claude Code now shows all your accounts', '')]])
         ask.say([[], [('  ✦ ', teal), ('ccd', teal + ';1'), ('  v%s is ready' % VERSION, dim)], []] + how_to(cols))
         return 0
     finally:
@@ -1776,8 +1782,9 @@ def cmd_uninstall(args):
                     break
             except subprocess.SubprocessError:
                 break
+    usage_screen_off()
     for name in ('config.json', 'tokens.json', 'moves.log', 'config.json.tmp', 'tokens.json.tmp',
-                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names'):
+                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen'):
         try:
             os.unlink(os.path.join(HOME, name))
         except OSError:
@@ -1804,7 +1811,7 @@ def cmd_uninstall(args):
         os.rmdir(HOME)
     except OSError:
         pass
-    print('ccd: removed. Your chats, your Claude Code login and your Codex folders are untouched.')
+    print('ccd: removed, with its /usage screen. Your chats, your Claude Code login and your Codex folders are untouched.')
     return 0
 
 
@@ -1897,6 +1904,92 @@ def add_names():
                 line += ' Your %s has its own cx, which wins: remove it to use this one.' % rc
                 break
         print(line, file=sys.stderr)
+
+
+PLUGIN_DIR = os.path.expanduser('~/.local/share/ccd/claude')  # ccd.sh writes the /usage plugin here (marketplace "ccd")
+USAGE_SET = os.path.join(HOME, 'usage-screen')  # the /usage version last switched on in Claude Code, or "off"
+
+
+def claude_plugin(*words):
+    try:
+        return subprocess.run([CLAUDE, 'plugin'] + list(words), capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def claude_listed(*words):
+    """`claude plugin [marketplace] list --json` as {id or name: entry}, or None when Claude Code doesn't answer."""
+    r = claude_plugin(*(words + ('list', '--json')))
+    try:
+        return {e.get('id') or e.get('name'): e for e in json.loads(r.stdout)} if r and r.returncode == 0 else None
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def ours(market):
+    return bool(market) and os.path.realpath(market.get('path') or '') == os.path.realpath(PLUGIN_DIR)
+
+
+def usage_screen():
+    """/usage in Claude Code shows every account with its 5-hour and weekly limits: the plugin usage@ccd, which comes
+    inside ccd (ccd.sh writes it to PLUGIN_DIR). It is switched on here, once for each new version of it, at install
+    and on a chat start typed in a terminal (a background update can't: it may run from a bot), before claude starts,
+    so the chat starting now has it. About a second, once. Someone who removed it (`claude plugin uninstall
+    usage@ccd`) keeps it removed. Off: "usage_screen": false in the settings. True when it was switched on just now,
+    for the first time."""
+    if settings().get('usage_screen', True) is False:
+        return False
+    try:
+        with open(os.path.join(PLUGIN_DIR, 'usage', '.claude-plugin', 'plugin.json')) as f:
+            want = json.load(f)['version']
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    try:
+        with open(USAGE_SET) as f:
+            done = f.read().strip()
+    except OSError:
+        done = ''
+    if done in (want, 'off'):
+        return False
+    have, markets = claude_listed(), claude_listed('marketplace')
+    if have is None or markets is None:
+        return False  # no Claude Code that answers: tried again at the next start
+    if markets.get('ccd') and not ours(markets['ccd']):
+        return False  # someone else's marketplace is called ccd: left alone
+
+    def keep(what):
+        try:
+            os.makedirs(HOME, mode=0o700, exist_ok=True)
+            with open(USAGE_SET, 'w') as f:
+                f.write(what + '\n')
+        except OSError:
+            pass
+    mine = have.get('usage@ccd')
+    if done and not mine:  # switched on before, gone now: they removed it
+        keep('off')
+        return False
+    if markets.get('ccd'):
+        claude_plugin('marketplace', 'update', 'ccd')
+    else:
+        claude_plugin('marketplace', 'add', PLUGIN_DIR)
+    if mine:
+        claude_plugin('update', 'usage@ccd')
+    else:
+        claude_plugin('install', 'usage@ccd', '--scope', 'user')
+    if ((claude_listed() or {}).get('usage@ccd') or {}).get('version') != want:
+        return False  # tried again at the next start
+    keep(want)
+    return not done
+
+
+def usage_screen_off():
+    """For ccd uninstall: take the /usage plugin and its marketplace out of Claude Code, only if they are ccd's."""
+    if not ours((claude_listed('marketplace') or {}).get('ccd')):
+        return
+    if 'usage@ccd' in (claude_listed() or {}):
+        claude_plugin('uninstall', 'usage@ccd')
+    claude_plugin('marketplace', 'remove', 'ccd')
 
 
 def self_update():
@@ -3016,6 +3109,9 @@ def main():
     if args[:1] and args[0] in COMMANDS:
         sys.exit(COMMANDS[args[0]](args[1:]) or 0)
     self_update()  # only chat starts: ccd's own commands (version, update, uninstall…) returned above
+    if (os.path.realpath(__file__) == os.path.realpath(PROGRAM) and sys.stdin.isatty() and sys.stderr.isatty()
+            and usage_screen()):
+        print('ccd: /usage in Claude Code now shows all your accounts.', file=sys.stderr)
     if called == 'ccdm':  # the same program under its other names
         args = ['--pick'] + args
     elif called == 'ccdr':
@@ -3149,7 +3245,338 @@ CCD_PROGRAM_END
 chmod 755 "${SHARE}/ccd.new"
 "${SHARE}/ccd.new" --version >/dev/null 2>&1 </dev/null \
   || { rm -f "${SHARE}/ccd.new"; fail "ccd didn't start with ${PY}; nothing was changed"; }
+# The /usage screen for Claude Code: a plugin (marketplace "ccd", plugin "usage") that ccd switches on at the next
+# chat start typed in a terminal. Written whole into a new folder, swapped in next to the program.
+# One { } group, so a file cut short anywhere in here fails as a whole before anything is replaced.
+PLUGIN="${SHARE}/claude"
+{
+rm -rf "${PLUGIN}.new" "${PLUGIN}.old"
+mkdir -p "${PLUGIN}.new/.claude-plugin" "${PLUGIN}.new/usage/.claude-plugin" "${PLUGIN}.new/usage/hooks"
+printf '%s\n' '{ "name": "ccd", "owner": { "name": "ccd" }, "plugins": [ { "name": "usage", "source": "./usage", "description": "/usage: every account ccd knows, with its 5-hour and weekly limits" } ] }' \
+  > "${PLUGIN}.new/.claude-plugin/marketplace.json"
+cat > "${PLUGIN}.new/usage/.claude-plugin/plugin.json" <<'CCD_FILE_END'
+{ "name": "usage", "version": "1.0.2", "description": "/usage: the 5-hour and weekly limits of every account ccd knows, as bars", "network": { "hosts": ["api.anthropic.com"] } }
+CCD_FILE_END
+cat > "${PLUGIN}.new/usage/hooks/hooks.json" <<'CCD_FILE_END'
+{ "modules": ["./register.tsx"] }
+CCD_FILE_END
+cat > "${PLUGIN}.new/usage/hooks/register.tsx" <<'CCD_FILE_END'
+import type { Register, EngineInterface } from 'claude-code'
+
+type Row = { label: string; detail?: string; inUse: boolean; five?: number | null; week?: number | null; fiveReset?: number | null; weekReset?: number | null; error?: string }
+
+const BAR = 32
+const API = 'https://api.anthropic.com/v1/messages'
+// One 1-token Haiku call per account; the limits come back in its response headers.
+const PING = JSON.stringify({
+  model: 'claude-haiku-5-5',
+  max_tokens: 1,
+  system: "You are Claude Code, Anthropic's official CLI for Claude.",
+  messages: [{ role: 'user', content: 'hi' }],
+})
+
+// Reads every account's token and pings each, then prints JSON (never the tokens). The accounts are ccd's:
+// Claude Code's own login (its Keychain item, read via /usr/bin/security, which that item already trusts, so no
+// prompt) and the ones added with `ccd add` (ccd's config.json, tokens in ccd's own Keychain items).
+const ACCOUNTS = String.raw`
+import json, os, pwd, re, subprocess, time, urllib.request, urllib.error
+TIERS = {'max_20x': 200, 'max_5x': 100}  # the login's rateLimitTier -> plan, as ccd reads it
+out = {'active': None, 'main': None, 'rows': [], 'checked': time.strftime('%I:%M %p').lstrip('0').lower()}
+body = os.environ['PING'].encode()
+def hdrs(t): return {'Authorization': 'Bearer ' + t, 'anthropic-beta': 'oauth-2025-04-20',
+                     'anthropic-version': '2023-06-01', 'content-type': 'application/json'}
+def ping(t, row):
+    try:
+        h = urllib.request.urlopen(urllib.request.Request('${API}', data=body, headers=hdrs(t)), timeout=20).headers
+    except urllib.error.HTTPError as e:
+        h = e.headers
+        if not h.get('anthropic-ratelimit-unified-status'):
+            try: why = json.loads(e.read().decode()).get('error', {}).get('details', {}).get('error_code', '')
+            except Exception: why = ''
+            if why == 'oauth_not_allowed_for_organization': row['error'] = 'its organisation switched off Claude Code'
+            else: row['error'] = 'token revoked' if e.code in (401, 403) else 'HTTP %d' % e.code
+    except Exception as e:
+        row['error'] = type(e).__name__
+    if 'error' not in row:
+        g = lambda k, f: f(h[k]) if h.get(k) else None
+        row.update(five=g('anthropic-ratelimit-unified-5h-utilization', float),
+                   week=g('anthropic-ratelimit-unified-7d-utilization', float),
+                   fiveReset=g('anthropic-ratelimit-unified-5h-reset', int),
+                   weekReset=g('anthropic-ratelimit-unified-7d-reset', int))
+        org = h.get('anthropic-organization-id')
+        if org: row['detail'] = 'ID ' + org[:8]; row['org'] = org
+    return row
+
+# Claude Code's own login. Never refreshed here (that would rotate the login Claude Code itself uses).
+main = {'key': 'main', 'label': 'Your Claude Code login'}
+try:
+    raw = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials',
+                          '-a', pwd.getpwuid(os.getuid()).pw_name, '-w'], capture_output=True, text=True, timeout=10).stdout
+    c = json.loads(raw)['claudeAiOauth']
+    plan = next((v for k, v in TIERS.items() if k in (c.get('rateLimitTier') or '')), None)
+    if plan: main['label'] += ' ($%d)' % plan
+    if c.get('expiresAt', 0) / 1000 < time.time():
+        main['error'] = 'login expired; it renews next time you use this account'
+    else:
+        ping(c['accessToken'], main)
+        try:
+            p = json.load(urllib.request.urlopen(urllib.request.Request('https://api.anthropic.com/api/oauth/profile',
+                                                                        headers=hdrs(c['accessToken'])), timeout=10))
+            main['detail'] = p['account']['email']
+            o = p.get('organization') or {}
+            if o.get('organization_type') == 'claude_team':  # a team plan: name it by its team
+                main['label'] = (o.get('name') or 'Team') + ' team account'
+        except Exception: pass
+    out['main'] = main
+except Exception:
+    pass  # no readable Keychain login; the session's own login is used instead
+
+# ccd's list (ccd add / ccd remove): its names, its tokens (Keychain service "ccd", made by /usr/bin/security, so
+# reading them back through it never prompts).
+def kc(key):
+    try:
+        r = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'ccd', '-a', key, '-w'],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    except Exception: return None
+home = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'ccd')
+try: ccd = json.load(open(os.path.join(home, 'config.json'))).get('accounts') or []
+except Exception: ccd = []
+token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
+seen = set()
+for a in ccd:
+    key = a.get('key') if isinstance(a, dict) else None
+    if not key or key in seen: continue
+    seen.add(key)
+    label = a.get('label') or key
+    if a.get('plan') and not re.search(r'\$\d', label): label += ' ($%s)' % a['plan']
+    t = kc(key)
+    if not t: continue
+    if os.environ.get('CCD_ACCOUNT'):  # started by ccd, which says which account it picked
+        if os.environ['CCD_ACCOUNT'] == key: out['active'] = key
+    elif token == t: out['active'] = key
+    row = ping(t, {'key': key, 'label': label})
+    if out['main'] and row.get('org') and row.get('org') == out['main'].get('org'):
+        # The same account as the Claude Code login: shown once, under the name it was added with.
+        out['main']['label'] = label
+        if out['active'] == key: out['active'] = None
+        continue
+    out['rows'].append(row)
+# An expired login can't be checked, but Claude Code's settings (~/.claude.json, the file that goes with the Keychain
+# item read above) still name its organisation: when an added account that answered is that organisation, the login
+# is that account under its other name (shown once, as ccd does).
+if out['main'] and out['main'].get('error', '').startswith('login expired'):
+    try: org = (json.load(open(os.path.expanduser('~/.claude.json'))).get('oauthAccount') or {}).get('organizationUuid')
+    except Exception: org = None
+    same = next((r for r in out['rows'] if org and r.get('org') == org and 'error' not in r), None)
+    if same:
+        out['main'], out['same'] = None, True
+        if not out['active'] and not os.environ.get('CCD_ACCOUNT'): out['active'] = same['key']
+print(json.dumps(out))
+`
+
+// The Python ccd runs on (the first line of its program), so no other python3 is asked for.
+const PYTHON = 'p=$(sed -n "1s/^#!\\([^ ]*\\).*/\\1/p" "$HOME/.local/share/ccd/ccd" 2>/dev/null); [ -x "$p" ] || p=python3; exec "$p" -I -c "$1"'
+
+function fromHeaders(h: Record<string, string>) {
+  const n = (k: string) => { const v = h[`anthropic-ratelimit-unified-${k}`]; return v === undefined ? null : Number(v) }
+  return { five: n('5h-utilization'), week: n('7d-utilization'), fiveReset: n('5h-reset'), weekReset: n('7d-reset') }
+}
+
+const LOGIN = 'Your Claude Code login'
+
+async function collect($: EngineInterface): Promise<{ rows: Row[]; checked: string }> {
+  const ran = await $.process.run(['/bin/sh', '-c', PYTHON, 'sh', ACCOUNTS], { env: { PING }, timeoutMs: 60_000 })
+  const backups: { active: string | null; main: Row | null; same?: boolean; rows: (Row & { key: string })[]; checked: string } =
+    ran.exitCode === 0 ? JSON.parse(ran.stdout) : { active: null, main: null, rows: [], checked: 'just now' }
+  const rows: Row[] = []
+
+  // Claude Code's login: read from its Keychain item (works even while a chat runs on an added account),
+  // else this session's own login.
+  if (backups.main) {
+    rows.push({ ...backups.main, inUse: !backups.active })
+  } else if (backups.same) {
+    // the login is one of the added accounts, shown under that name
+  } else if (backups.active) {
+    rows.push({ label: LOGIN, inUse: false, error: "its login isn't readable from the keychain" })
+  } else {
+    const auth = await $.session.authorize()
+    const res = auth
+      ? await $.http.fetch(API, {
+          method: 'POST',
+          auth: auth.handle,
+          headers: { 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+          body: PING,
+        })
+      : undefined
+    rows.push(
+      res && res.headers['anthropic-ratelimit-unified-status'] !== undefined
+        ? { label: LOGIN, inUse: true, ...fromHeaders(res.headers) }
+        : { label: LOGIN, inUse: true, error: res ? `HTTP ${res.status}` : 'not signed in' },
+    )
+  }
+  for (const r of backups.rows) rows.push({ ...r, inUse: backups.active === r.key })
+  if (ran.exitCode !== 0) rows.push({ label: 'Your ccd accounts', inUse: false, error: ran.stderr.trim().split('\n').pop() || 'script failed' })
+  return { rows, checked: backups.checked }
+}
+
+const pct = (x?: number | null) => Math.round((x ?? 0) * 100)
+
+function until(epoch?: number | null) {
+  if (!epoch) return ''
+  let m = Math.max(0, Math.round((epoch * 1000 - Date.now()) / 60_000))
+  const d = Math.floor(m / 1440); m -= d * 1440
+  const h = Math.floor(m / 60); m -= h * 60
+  return 'resets in ' + (d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`)
+}
+
+// The transcript row (also what the model reads). The drawing below parses it back.
+function asText({ rows, checked }: { rows: Row[]; checked: string }) {
+  return [`Claude usage · checked ${checked}`, ...rows.map(r =>
+    `- ${r.label}${r.detail ? ' · ' + r.detail : ''}${r.inUse ? ' [in use]' : ''}: ` +
+    (r.error ? `couldn't check (${r.error})`
+      : [r.five != null ? `5-hour ${pct(r.five)}% (${until(r.fiveReset)})` : '',
+         r.week != null ? `weekly ${pct(r.week)}% (${until(r.weekReset)})` : '']
+          .filter(Boolean).join(' · ') || 'no limits reported'))].join('\n')
+}
+
+const HEAD = /Claude usage · checked (.*)$/
+const LINE = /^- (.+?)( \[in use\])?: (.*)$/
+const LIMIT = /^(5-hour|weekly) (\d+)% \((.*)\)$/
+const ERROR = /^couldn't check \((.*)\)$/
+
+// Cool to hot along the bar: teal, sky, violet, pink, rose.
+const STOPS = [[45, 212, 191], [56, 189, 248], [167, 139, 250], [244, 114, 182], [251, 113, 133]] as const
+const TRACK = '#2b2d3a'
+const SHADES = 24 // a bar is drawn in this many colour steps, one Text per run
+const hex = (c: readonly number[]) => '#' + c.map(v => Math.round(v).toString(16).padStart(2, '0')).join('')
+function at(t: number) {
+  const x = Math.min(Math.max(t, 0), 1) * (STOPS.length - 1)
+  const i = Math.min(Math.floor(x), STOPS.length - 2)
+  const a = STOPS[i]!, b = STOPS[i + 1]!, f = x - i
+  return hex(a.map((v, k) => v + (b[k]! - v) * f))
+}
+const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
+
+type Limit = { name: string; p: number; reset: string }
+type Account = { label: string; detail?: string; inUse: boolean; error?: string; limits: Limit[] }
+
+function parse(text: string): { checked: string; accounts: Account[] } | null {
+  const [first = '', ...lines] = text.split('\n')
+  const head = first.match(HEAD)
+  if (!head || !lines.length) return null
+  const accounts: Account[] = []
+  for (const l of lines) {
+    const m = l.match(LINE)
+    if (!m) return null
+    const [, full = '', inUse, rest = ''] = m
+    const [label = '', ...more] = full.split(' · ')
+    const error = rest.match(ERROR)?.[1] ?? (rest === 'no limits reported' ? rest : undefined)
+    const limits = error ? [] : rest.split(' · ').flatMap(x => {
+      const lm = x.match(LIMIT)
+      return lm ? [{ name: lm[1] === 'weekly' ? 'Weekly limit' : '5-hour limit', p: Number(lm[2]), reset: lm[3] ?? '' }] : []
+    })
+    accounts.push({ label, detail: more.join(' · ') || undefined, inUse: !!inUse, error, limits })
+  }
+  return { checked: head[1] ?? '', accounts }
+}
+
+const worst = (a: Account) => Math.max(...a.limits.map(l => l.p))
+
+function advice(accounts: Account[]) {
+  const ok = accounts.filter(a => !a.error && a.limits.length)
+  const now = accounts.find(a => a.inUse)
+  if (now && !now.error && worst(now) < 80) return { text: "Plenty of room on the account you're on.", hot: false }
+  const best = ok.filter(a => !a.inUse).sort((a, b) => worst(a) - worst(b))[0]
+  if (!best) return { text: 'Every account is running low.', hot: true }
+  return { text: `Switch soon: ${best.label} has the most room left (${worst(best)}% used).`, hot: true }
+}
+
+export const register: Register = on => {
+  // Answering without next() replaces the built-in /usage; on failure the built-in runs.
+  on('command.run', { command: 'usage' }, async ($, e, next) =>
+    collect($).then(r => ({ text: asText(r) })).catch(() => next(e)))
+
+  on('ui.render', { component: 'CommandOutput', props: { command: 'usage' } }, async ($, e, next) => {
+    const data = parse(e.props.text)
+    if (!data) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const cols = e.viewport?.columns ?? 100
+    const W = Math.max(24, Math.min(76, cols - 12)) // bar width in cells
+    const tip = (p: number) => at(Math.max(p, 1) / 100)
+
+    // One row of a bar: gradient runs, a fractional tip, then the track.
+    const row = (p: number, k: string) => {
+      const cells = (Math.min(p, 100) / 100) * W
+      const full = Math.floor(cells)
+      const part = EIGHTHS[Math.floor((cells - full) * 8)] ?? ''
+      const runs: { color: string; n: number }[] = []
+      for (let i = 0; i < full; i++) {
+        const color = at(Math.floor((i / W) * SHADES) / (SHADES - 1))
+        const last = runs[runs.length - 1]
+        if (last && last.color === color) last.n++
+        else runs.push({ color, n: 1 })
+      }
+      return (
+        <Box key={k} flexDirection="row">
+          {runs.map(r => <Text color={r.color}>{'█'.repeat(r.n)}</Text>)}
+          {part ? <Text color={tip(p)} backgroundColor={TRACK}>{part}</Text> : null}
+          <Text color={TRACK}>{'█'.repeat(Math.max(0, W - full - (part ? 1 : 0)))}</Text>
+        </Box>
+      )
+    }
+
+    const gauge = (l: Limit, k: string) => (
+      <Box key={k} flexDirection="column" marginTop={1}>
+        <Box flexDirection="row" width={W} justifyContent="space-between">
+          <Text>{l.name}</Text>
+          <Box flexDirection="row">
+            <Text bold color={tip(l.p)}>{`${l.p}%`}</Text>
+            <Text dimColor>{`  ·  ${l.reset}`}</Text>
+          </Box>
+        </Box>
+        {row(l.p, k + 'a')}
+        {row(l.p, k + 'b')}
+      </Box>
+    )
+
+    const tip0 = advice(data.accounts)
+    return (
+      <Box flexDirection="column" paddingY={1} paddingX={1}>
+        <Box flexDirection="row" width={W + 6} justifyContent="space-between">
+          <Text bold color="claude">{'✦  Claude usage'}</Text>
+          <Text dimColor>{`checked ${data.checked}`}</Text>
+        </Box>
+        <Box marginTop={1}>
+          <Text color={tip0.hot ? STOPS_HOT : STOPS_COOL}>{tip0.text}</Text>
+        </Box>
+        {data.accounts.map((a, i) => (
+          <Box key={'acct' + i} flexDirection="column" marginTop={1} paddingX={2} paddingBottom={1}
+               borderStyle="round" borderColor={a.inUse ? STOPS_COOL : TRACK} width={W + 6}>
+            <Box flexDirection="row" marginTop={1}>
+              <Text bold>{a.label}</Text>
+              {a.detail ? <Text dimColor>{'   ' + a.detail}</Text> : null}
+              {a.inUse ? <Text>{'   '}</Text> : null}
+              {a.inUse ? <Text color="#0b1220" backgroundColor={STOPS_COOL} bold>{' in use '}</Text> : null}
+            </Box>
+            {a.error
+              ? <Box marginTop={1}><Text dimColor>{"Couldn't check: " + a.error}</Text></Box>
+              : a.limits.map((l, j) => gauge(l, `g${i}-${j}`))}
+          </Box>
+        ))}
+      </Box>
+    )
+  })
+}
+
+const STOPS_COOL = hex(STOPS[0])
+const STOPS_HOT = hex(STOPS[4])
+CCD_FILE_END
 mv -f "${SHARE}/ccd.new" "${SHARE}/ccd"
+if [ -d "$PLUGIN" ]; then mv "$PLUGIN" "${PLUGIN}.old"; fi
+mv "${PLUGIN}.new" "$PLUGIN"
+rm -rf "${PLUGIN}.old"
+}
 # ccd updating itself in the background: the program only. It runs with whatever PATH started the chat (a bot,
 # a launchd job), so the links and the shell's settings, set up by the person, are never touched from here.
 if [ -n "${CCD_PROGRAM_ONLY:-}" ]; then

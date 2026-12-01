@@ -1535,5 +1535,130 @@ class WhichWay(unittest.TestCase):
             self.assertFalse(ccd.auto_on())
 
 
+
+class FakeClaude:
+    """Stands in for `claude plugin ...`: keeps the marketplaces and plugins it was told about, logs every call."""
+    def __init__(self, plugins=None, markets=None, answers=True, folder_version=None):
+        self.plugins = dict(plugins or {})  # id -> version
+        self.markets = dict(markets or {})  # name -> path
+        self.answers, self.calls, self.folder_version = answers, [], folder_version
+
+    def __call__(self, *words):
+        self.calls.append(words)
+        if not self.answers:
+            return None
+        out, w = '', list(words)
+        if w == ['list', '--json']:
+            out = json.dumps([{'id': i, 'version': v} for i, v in self.plugins.items()])
+        elif w == ['marketplace', 'list', '--json']:
+            out = json.dumps([{'name': n, 'path': p} for n, p in self.markets.items()])
+        elif w[:2] == ['marketplace', 'add']:
+            self.markets['ccd'] = w[2]
+        elif w[:2] == ['marketplace', 'remove']:
+            self.markets.pop(w[2], None)
+        elif w[:1] in (['install'], ['update']):
+            self.plugins[w[1]] = self.folder_version
+        elif w[:1] == ['uninstall']:
+            self.plugins.pop(w[1], None)
+        return mock.Mock(returncode=0, stdout=out)
+
+    def changed(self):
+        return [c for c in self.calls if 'list' not in c]
+
+
+class UsageScreen(unittest.TestCase):
+    """/usage in Claude Code: the plugin that comes inside ccd, switched on once per version of it."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='ccd-plugin-')
+        os.makedirs(os.path.join(self.dir, 'usage', '.claude-plugin'))
+        self.version('1.0.0')
+        for name in ('PLUGIN_DIR', 'USAGE_SET'):
+            p = mock.patch.object(ccd, name, self.dir if name == 'PLUGIN_DIR' else os.path.join(self.dir, 'usage-screen'))
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(ccd, 'settings', return_value={})
+        self.settings = p.start()
+        self.addCleanup(p.stop)
+
+    def version(self, v):
+        with open(os.path.join(self.dir, 'usage', '.claude-plugin', 'plugin.json'), 'w') as f:
+            json.dump({'name': 'usage', 'version': v}, f)
+
+    def run_with(self, fake):
+        if not fake.folder_version:
+            with open(os.path.join(self.dir, 'usage', '.claude-plugin', 'plugin.json')) as f:
+                fake.folder_version = json.load(f)['version']
+        with mock.patch.object(ccd, 'claude_plugin', fake):
+            return ccd.usage_screen()
+
+    def kept(self):
+        with open(ccd.USAGE_SET) as f:
+            return f.read().strip()
+
+    def test_first_start_adds_the_marketplace_and_installs_it_once(self):
+        fake = FakeClaude()
+        self.assertTrue(self.run_with(fake))
+        self.assertEqual(fake.changed(), [('marketplace', 'add', self.dir), ('install', 'usage@ccd', '--scope', 'user')])
+        self.assertEqual(self.kept(), '1.0.0')
+        again = FakeClaude(plugins={'usage@ccd': '1.0.0'}, markets={'ccd': self.dir})
+        self.assertFalse(self.run_with(again))
+        self.assertEqual(again.calls, [])  # nothing asked of Claude Code once it is in
+
+    def test_a_new_version_is_updated_quietly(self):
+        self.run_with(FakeClaude())
+        self.version('1.0.1')
+        fake = FakeClaude(plugins={'usage@ccd': '1.0.0'}, markets={'ccd': self.dir})
+        self.assertFalse(self.run_with(fake))  # not the first time: nothing to say
+        self.assertEqual(fake.changed(), [('marketplace', 'update', 'ccd'), ('update', 'usage@ccd')])
+        self.assertEqual(self.kept(), '1.0.1')
+
+    def test_removed_by_the_person_stays_removed(self):
+        self.run_with(FakeClaude())
+        self.version('1.0.1')
+        fake = FakeClaude(markets={'ccd': self.dir})  # they ran claude plugin uninstall usage@ccd
+        self.assertFalse(self.run_with(fake))
+        self.assertEqual(fake.changed(), [])
+        self.assertEqual(self.kept(), 'off')
+        self.version('1.0.2')
+        later = FakeClaude(markets={'ccd': self.dir})
+        self.assertFalse(self.run_with(later))
+        self.assertEqual(later.calls, [])
+
+    def test_off_in_the_settings_or_no_plugin_folder_asks_nothing(self):
+        self.settings.return_value = {'usage_screen': False}
+        fake = FakeClaude()
+        self.assertFalse(self.run_with(fake))
+        self.assertEqual(fake.calls, [])
+        self.settings.return_value = {}
+        os.unlink(os.path.join(self.dir, 'usage', '.claude-plugin', 'plugin.json'))
+        with mock.patch.object(ccd, 'claude_plugin', fake):
+            self.assertFalse(ccd.usage_screen())
+        self.assertEqual(fake.calls, [])
+
+    def test_no_claude_code_or_a_failed_install_is_tried_again_next_time(self):
+        self.assertFalse(self.run_with(FakeClaude(answers=False)))
+        self.assertFalse(os.path.exists(ccd.USAGE_SET))
+        broken = FakeClaude(folder_version='0.0.1')  # the install didn't take
+        self.assertFalse(self.run_with(broken))
+        self.assertFalse(os.path.exists(ccd.USAGE_SET))
+        self.assertTrue(self.run_with(FakeClaude()))
+
+    def test_someone_elses_marketplace_called_ccd_is_left_alone(self):
+        fake = FakeClaude(markets={'ccd': '/somewhere/else'})
+        self.assertFalse(self.run_with(fake))
+        self.assertEqual(fake.changed(), [])
+        with mock.patch.object(ccd, 'claude_plugin', fake):
+            ccd.usage_screen_off()
+        self.assertEqual(fake.changed(), [])
+
+    def test_uninstall_takes_out_the_plugin_and_its_marketplace(self):
+        fake = FakeClaude(plugins={'usage@ccd': '1.0.0', 'other@x': '2'}, markets={'ccd': self.dir, 'x': '/x'})
+        with mock.patch.object(ccd, 'claude_plugin', fake):
+            ccd.usage_screen_off()
+        self.assertEqual(fake.changed(), [('uninstall', 'usage@ccd'), ('marketplace', 'remove', 'ccd')])
+        self.assertEqual(fake.plugins, {'other@x': '2'})
+        self.assertEqual(fake.markets, {'x': '/x'})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
