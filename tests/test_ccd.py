@@ -1572,8 +1572,9 @@ class UsageScreen(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix='ccd-plugin-')
         os.makedirs(os.path.join(self.dir, 'usage', '.claude-plugin'))
         self.version('1.0.0')
-        for name in ('PLUGIN_DIR', 'USAGE_SET'):
-            p = mock.patch.object(ccd, name, self.dir if name == 'PLUGIN_DIR' else os.path.join(self.dir, 'usage-screen'))
+        for name, value in (('PLUGIN_DIR', self.dir), ('USAGE_SET', os.path.join(self.dir, 'usage-screen')),
+                            ('USAGE_TRIED', os.path.join(self.dir, 'usage-screen-tried'))):
+            p = mock.patch.object(ccd, name, value)
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.object(ccd, 'settings', return_value={})
@@ -1635,13 +1636,61 @@ class UsageScreen(unittest.TestCase):
             self.assertFalse(ccd.usage_screen())
         self.assertEqual(fake.calls, [])
 
-    def test_no_claude_code_or_a_failed_install_is_tried_again_next_time(self):
-        self.assertFalse(self.run_with(FakeClaude(answers=False)))
+    def a_day_later(self):
+        with open(ccd.USAGE_TRIED) as f:
+            what, at = f.read().split()
+        with open(ccd.USAGE_TRIED, 'w') as f:
+            f.write('%s %d\n' % (what, float(at) - ccd.CHECK_EVERY - 1))
+
+    def test_a_failure_waits_a_day_instead_of_slowing_every_start(self):
+        self.assertFalse(self.run_with(FakeClaude(answers=False)))  # no Claude Code that answers
         self.assertFalse(os.path.exists(ccd.USAGE_SET))
-        broken = FakeClaude(folder_version='0.0.1')  # the install didn't take
+        soon = FakeClaude()
+        self.assertFalse(self.run_with(soon))
+        self.assertEqual(soon.calls, [])  # the next start asks nothing
+        self.a_day_later()
+        broken = FakeClaude(folder_version='0.0.1')  # a day later: tried again, and the install doesn't take
         self.assertFalse(self.run_with(broken))
+        self.assertIn(('install', 'usage@ccd', '--scope', 'user'), broken.calls)
         self.assertFalse(os.path.exists(ccd.USAGE_SET))
+        soon = FakeClaude()
+        self.assertFalse(self.run_with(soon))
+        self.assertEqual(soon.calls, [])
+        self.a_day_later()
         self.assertTrue(self.run_with(FakeClaude()))
+        self.assertEqual(self.kept(), '1.0.0')
+        self.assertFalse(os.path.exists(ccd.USAGE_TRIED))
+        self.version('1.0.1')  # a new version is tried at once, whatever failed before
+        fake = FakeClaude(plugins={'usage@ccd': '1.0.0'}, markets={'ccd': self.dir})
+        self.run_with(fake)
+        self.assertEqual(self.kept(), '1.0.1')
+
+    def test_switched_off_in_the_settings_it_is_taken_out_and_comes_back_when_switched_on(self):
+        self.run_with(FakeClaude())
+        self.settings.return_value = {'usage_screen': False}
+        fake = FakeClaude(plugins={'usage@ccd': '1.0.0', 'other@x': '2'}, markets={'ccd': self.dir})
+        self.assertFalse(self.run_with(fake))
+        self.assertEqual(fake.changed(), [('uninstall', 'usage@ccd'), ('marketplace', 'remove', 'ccd')])
+        self.assertFalse(os.path.exists(ccd.USAGE_SET))
+        later = FakeClaude(plugins={'other@x': '2'})
+        self.assertFalse(self.run_with(later))
+        self.assertEqual(later.calls, [])  # stays out, asks nothing
+        self.settings.return_value = {}
+        back = FakeClaude(plugins={'other@x': '2'})
+        self.assertTrue(self.run_with(back))
+        self.assertIn(('install', 'usage@ccd', '--scope', 'user'), back.calls)
+
+    def test_switching_off_waits_a_day_when_claude_code_doesnt_answer(self):
+        self.run_with(FakeClaude())
+        self.settings.return_value = {'usage_screen': False}
+        self.assertFalse(self.run_with(FakeClaude(answers=False)))
+        self.assertEqual(self.kept(), '1.0.0')  # still on: nothing could take it out
+        soon = FakeClaude(plugins={'usage@ccd': '1.0.0'}, markets={'ccd': self.dir})
+        self.run_with(soon)
+        self.assertEqual(soon.calls, [])
+        self.a_day_later()
+        self.run_with(soon)
+        self.assertIn(('uninstall', 'usage@ccd'), soon.calls)
 
     def test_someone_elses_marketplace_called_ccd_is_left_alone(self):
         fake = FakeClaude(markets={'ccd': '/somewhere/else'})

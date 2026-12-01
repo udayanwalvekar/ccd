@@ -12,11 +12,12 @@ const PING = JSON.stringify({
   messages: [{ role: 'user', content: 'hi' }],
 })
 
-// Reads every account's token and pings each, then prints JSON (never the tokens). The accounts are ccd's:
-// Claude Code's own login (its Keychain item, read via /usr/bin/security, which that item already trusts, so no
-// prompt) and the ones added with `ccd add` (ccd's config.json, tokens in ccd's own Keychain items).
+// Reads every account's token, checks them all at once, then prints JSON (never the tokens). The accounts are
+// ccd's: Claude Code's own login (its Keychain item, read via /usr/bin/security, which that item already trusts, so
+// no prompt) and the ones added with `ccd add` (ccd's config.json, tokens in ccd's own Keychain items).
 const ACCOUNTS = String.raw`
 import json, os, pwd, re, subprocess, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 TIERS = {'max_20x': 200, 'max_5x': 100}  # the login's rateLimitTier -> plan, as ccd reads it
 out = {'active': None, 'main': None, 'rows': [], 'checked': time.strftime('%I:%M %p').lstrip('0').lower()}
 body = os.environ['PING'].encode()
@@ -24,7 +25,7 @@ def hdrs(t): return {'Authorization': 'Bearer ' + t, 'anthropic-beta': 'oauth-20
                      'anthropic-version': '2023-06-01', 'content-type': 'application/json'}
 def ping(t, row):
     try:
-        h = urllib.request.urlopen(urllib.request.Request('${API}', data=body, headers=hdrs(t)), timeout=20).headers
+        h = urllib.request.urlopen(urllib.request.Request('${API}', data=body, headers=hdrs(t)), timeout=8).headers
     except urllib.error.HTTPError as e:
         h = e.headers
         if not h.get('anthropic-ratelimit-unified-status'):
@@ -33,7 +34,7 @@ def ping(t, row):
             if why == 'oauth_not_allowed_for_organization': row['error'] = 'its organisation switched off Claude Code'
             else: row['error'] = 'token revoked' if e.code in (401, 403) else 'HTTP %d' % e.code
     except Exception as e:
-        row['error'] = type(e).__name__
+        row['error'] = 'no answer (%s)' % type(e).__name__
     if 'error' not in row:
         g = lambda k, f: f(h[k]) if h.get(k) else None
         row.update(five=g('anthropic-ratelimit-unified-5h-utilization', float),
@@ -42,73 +43,85 @@ def ping(t, row):
                    weekReset=g('anthropic-ratelimit-unified-7d-reset', int))
         org = h.get('anthropic-organization-id')
         if org: row['detail'] = 'ID ' + org[:8]; row['org'] = org
-    return row
+def profile(t, row):  # the login's email, and a team plan's name
+    try:
+        p = json.load(urllib.request.urlopen(urllib.request.Request('https://api.anthropic.com/api/oauth/profile',
+                                                                    headers=hdrs(t)), timeout=8))
+        row['email'] = p['account']['email']
+        o = p.get('organization') or {}
+        if o.get('organization_type') == 'claude_team': row['team'] = (o.get('name') or 'Team') + ' team account'
+    except Exception: pass
+def security(*words):
+    try:
+        r = subprocess.run(['/usr/bin/security', 'find-generic-password'] + list(words) + ['-w'],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ''
+    except Exception: return ''
 
+jobs = []
 # Claude Code's own login. Never refreshed here (that would rotate the login Claude Code itself uses).
-main = {'key': 'main', 'label': 'Your Claude Code login'}
+main = None
 try:
-    raw = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials',
-                          '-a', pwd.getpwuid(os.getuid()).pw_name, '-w'], capture_output=True, text=True, timeout=10).stdout
-    c = json.loads(raw)['claudeAiOauth']
+    c = json.loads(security('-s', 'Claude Code-credentials', '-a', pwd.getpwuid(os.getuid()).pw_name))['claudeAiOauth']
     plan = next((v for k, v in TIERS.items() if k in (c.get('rateLimitTier') or '')), None)
-    if plan: main['label'] += ' ($%d)' % plan
+    main = {'key': 'main', 'label': 'Your Claude Code login' + (' ($%d)' % plan if plan else '')}
     if c.get('expiresAt', 0) / 1000 < time.time():
         main['error'] = 'login expired; it renews next time you use this account'
     else:
-        ping(c['accessToken'], main)
-        try:
-            p = json.load(urllib.request.urlopen(urllib.request.Request('https://api.anthropic.com/api/oauth/profile',
-                                                                        headers=hdrs(c['accessToken'])), timeout=10))
-            main['detail'] = p['account']['email']
-            o = p.get('organization') or {}
-            if o.get('organization_type') == 'claude_team':  # a team plan: name it by its team
-                main['label'] = (o.get('name') or 'Team') + ' team account'
-        except Exception: pass
-    out['main'] = main
+        jobs += [lambda: ping(c['accessToken'], main), lambda: profile(c['accessToken'], main)]
 except Exception:
     pass  # no readable Keychain login; the session's own login is used instead
 
 # ccd's list (ccd add / ccd remove): its names, its tokens (Keychain service "ccd", made by /usr/bin/security, so
 # reading them back through it never prompts).
-def kc(key):
-    try:
-        r = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'ccd', '-a', key, '-w'],
-                           capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
-    except Exception: return None
 home = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'ccd')
 try: ccd = json.load(open(os.path.join(home, 'config.json'))).get('accounts') or []
 except Exception: ccd = []
-token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
-seen = set()
+token, pick = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), os.environ.get('CCD_ACCOUNT')
+rows, seen = [], set()
 for a in ccd:
     key = a.get('key') if isinstance(a, dict) else None
-    if not key or key in seen: continue
+    if not isinstance(key, str) or not key or key in seen: continue
     seen.add(key)
-    label = a.get('label') or key
+    label = str(a.get('label') or key)
     if a.get('plan') and not re.search(r'\$\d', label): label += ' ($%s)' % a['plan']
-    t = kc(key)
+    t = security('-s', 'ccd', '-a', key)
     if not t: continue
-    if os.environ.get('CCD_ACCOUNT'):  # started by ccd, which says which account it picked
-        if os.environ['CCD_ACCOUNT'] == key: out['active'] = key
+    if pick:  # started by ccd, which says which account it picked
+        if pick == key: out['active'] = key
     elif token == t: out['active'] = key
-    row = ping(t, {'key': key, 'label': label})
-    if out['main'] and row.get('org') and row.get('org') == out['main'].get('org'):
-        # The same account as the Claude Code login: shown once, under the name it was added with.
-        out['main']['label'] = label
-        if out['active'] == key: out['active'] = None
+    rows.append({'key': key, 'label': label})
+    jobs.append(lambda t=t, row=rows[-1]: ping(t, row))
+if jobs:
+    with ThreadPoolExecutor(len(jobs)) as pool: list(pool.map(lambda job: job(), jobs))
+if main:
+    if main.get('team'): main['label'] = main.pop('team')
+    if main.get('email'): main['detail'] = main.pop('email')
+
+# The login is often one of the added accounts: the same organisation AND the same figures = the same account
+# (a team shares an organisation, but each person in it has their own limits), shown once, under its added name.
+fig = lambda r: (r.get('five') or 0, r.get('week') or 0)
+def same(a, b):
+    return ('error' not in a and 'error' not in b and bool(a.get('org')) and a.get('org') == b.get('org')
+            and all(abs(x - y) < 0.02 for x, y in zip(fig(a), fig(b))))
+for row in rows:
+    if main and same(main, row):
+        main['label'] = row['label']
+        if out['active'] == row['key']: out['active'] = None
         continue
     out['rows'].append(row)
 # An expired login can't be checked, but Claude Code's settings (~/.claude.json, the file that goes with the Keychain
 # item read above) still name its organisation: when an added account that answered is that organisation, the login
-# is that account under its other name (shown once, as ccd does).
-if out['main'] and out['main'].get('error', '').startswith('login expired'):
+# is taken to be that account under its other name, as ccd does.
+if main and main.get('error', '').startswith('login expired'):
     try: org = (json.load(open(os.path.expanduser('~/.claude.json'))).get('oauthAccount') or {}).get('organizationUuid')
     except Exception: org = None
-    same = next((r for r in out['rows'] if org and r.get('org') == org and 'error' not in r), None)
-    if same:
-        out['main'], out['same'] = None, True
-        if not out['active'] and not os.environ.get('CCD_ACCOUNT'): out['active'] = same['key']
+    twin = next((r for r in out['rows'] if org and r.get('org') == org and 'error' not in r), None)
+    if twin:
+        main, out['same'] = None, True
+        if not out['active'] and not pick: out['active'] = twin['key']
+for row in out['rows'] + ([main] if main else []): row.pop('org', None)
+out['main'] = main
 print(json.dumps(out))
 `
 
@@ -123,7 +136,7 @@ function fromHeaders(h: Record<string, string>) {
 const LOGIN = 'Your Claude Code login'
 
 async function collect($: EngineInterface): Promise<{ rows: Row[]; checked: string }> {
-  const ran = await $.process.run(['/bin/sh', '-c', PYTHON, 'sh', ACCOUNTS], { env: { PING }, timeoutMs: 60_000 })
+  const ran = await $.process.run(['/bin/sh', '-c', PYTHON, 'sh', ACCOUNTS], { env: { PING }, timeoutMs: 30_000 })
   const backups: { active: string | null; main: Row | null; same?: boolean; rows: (Row & { key: string })[]; checked: string } =
     ran.exitCode === 0 ? JSON.parse(ran.stdout) : { active: null, main: null, rows: [], checked: 'just now' }
   const rows: Row[] = []
@@ -168,9 +181,11 @@ function until(epoch?: number | null) {
 }
 
 // The transcript row (also what the model reads). The drawing below parses it back.
+// A name is free text: its ': ' and ' · ' get a no-break space, so they can't split the line the drawing reads back.
+const tidy = (x: string) => x.replace(/: /g, ':\u00a0').replace(/ · /g, ' ·\u00a0').replace(/ \[in use\]/g, '\u00a0[in use]')
 function asText({ rows, checked }: { rows: Row[]; checked: string }) {
   return [`Claude usage · checked ${checked}`, ...rows.map(r =>
-    `- ${r.label}${r.detail ? ' · ' + r.detail : ''}${r.inUse ? ' [in use]' : ''}: ` +
+    `- ${tidy(r.label)}${r.detail ? ' · ' + tidy(r.detail) : ''}${r.inUse ? ' [in use]' : ''}: ` +
     (r.error ? `couldn't check (${r.error})`
       : [r.five != null ? `5-hour ${pct(r.five)}% (${until(r.fiveReset)})` : '',
          r.week != null ? `weekly ${pct(r.week)}% (${until(r.weekReset)})` : '']

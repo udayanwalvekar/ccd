@@ -9,7 +9,7 @@ another of your accounts by itself when the one it is on runs out.
   ccdr            reopen a chat on another account, e.g. one that stopped at its limit (r = resume)
   ccd add         add another of your accounts
   ccd accounts    every account with its 5-hour and weekly limits
-  /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage)
+  /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage back)
   ccd remove X    forget an account
   ccd 200 / 100   only accounts on that plan ($ a month)
   ccd update      get the newest ccd now (it also updates itself once a day; your accounts stay)
@@ -1736,7 +1736,7 @@ def cmd_uninstall(args):
                 break
     usage_screen_off()
     for name in ('config.json', 'tokens.json', 'moves.log', 'config.json.tmp', 'tokens.json.tmp',
-                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen'):
+                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen', 'usage-screen-tried'):
         try:
             os.unlink(os.path.join(HOME, name))
         except OSError:
@@ -1860,11 +1860,12 @@ def add_names():
 
 PLUGIN_DIR = os.path.expanduser('~/.local/share/ccd/claude')  # ccd.sh writes the /usage plugin here (marketplace "ccd")
 USAGE_SET = os.path.join(HOME, 'usage-screen')  # the /usage version last switched on in Claude Code, or "off"
+USAGE_TRIED = os.path.join(HOME, 'usage-screen-tried')  # "<version> <time>" of an attempt that hasn't worked yet
 
 
 def claude_plugin(*words):
     try:
-        return subprocess.run([CLAUDE, 'plugin'] + list(words), capture_output=True, text=True, timeout=60,
+        return subprocess.run([CLAUDE, 'plugin'] + list(words), capture_output=True, text=True, timeout=20,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1887,36 +1888,58 @@ def usage_screen():
     """/usage in Claude Code shows every account with its 5-hour and weekly limits: the plugin usage@ccd, which comes
     inside ccd (ccd.sh writes it to PLUGIN_DIR). It is switched on here, once for each new version of it, at install
     and on a chat start typed in a terminal (a background update can't: it may run from a bot), before claude starts,
-    so the chat starting now has it. About a second, once. Someone who removed it (`claude plugin uninstall
-    usage@ccd`) keeps it removed. Off: "usage_screen": false in the settings. True when it was switched on just now,
-    for the first time."""
-    if settings().get('usage_screen', True) is False:
-        return False
-    try:
-        with open(os.path.join(PLUGIN_DIR, 'usage', '.claude-plugin', 'plugin.json')) as f:
-            want = json.load(f)['version']
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+    so the chat starting now has it: about a second, once. An attempt that doesn't take (no Claude Code that answers,
+    a refused install, someone else's marketplace called ccd) is tried again a day later, never at every start.
+    Someone who removed it (`claude plugin uninstall usage@ccd`) keeps it removed. "usage_screen": false in the
+    settings takes it out again (Claude Code's own /usage comes back) and keeps it out. True when it was switched on
+    just now, for the first time."""
     try:
         with open(USAGE_SET) as f:
             done = f.read().strip()
     except OSError:
         done = ''
-    if done in (want, 'off'):
+    off = settings().get('usage_screen', True) is False
+    if off and done in ('', 'off'):
+        return False
+    try:
+        with open(USAGE_TRIED) as f:
+            tried, at = f.read().split()
+        if tried == ('remove' if off else '') + _usage_version() and time.time() - float(at) < CHECK_EVERY:
+            return False  # an attempt for this already failed today
+    except (OSError, ValueError):
+        pass
+    want = _usage_version()
+    if not off and (not want or done in (want, 'off')):
+        return False
+    try:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        with open(USAGE_TRIED, 'w') as f:  # first: whatever stops this attempt, the next waits a day
+            f.write('%s %d\n' % (('remove' if off else '') + want, time.time()))
+    except OSError:
+        pass
+
+    def keep(what):  # what is switched on now ('' = nothing); the failed attempt is over
+        try:
+            if what:
+                with open(USAGE_SET, 'w') as f:
+                    f.write(what + '\n')
+            else:
+                os.unlink(USAGE_SET)
+        except OSError:
+            pass
+        try:
+            os.unlink(USAGE_TRIED)
+        except OSError:
+            pass
+    if off:  # switched off in the settings after ccd switched it on: take it out
+        if usage_screen_off():
+            keep('')
         return False
     have, markets = claude_listed(), claude_listed('marketplace')
     if have is None or markets is None:
-        return False  # no Claude Code that answers: tried again at the next start
+        return False  # no Claude Code that answers
     if markets.get('ccd') and not ours(markets['ccd']):
         return False  # someone else's marketplace is called ccd: left alone
-
-    def keep(what):
-        try:
-            os.makedirs(HOME, mode=0o700, exist_ok=True)
-            with open(USAGE_SET, 'w') as f:
-                f.write(what + '\n')
-        except OSError:
-            pass
     mine = have.get('usage@ccd')
     if done and not mine:  # switched on before, gone now: they removed it
         keep('off')
@@ -1930,18 +1953,33 @@ def usage_screen():
     else:
         claude_plugin('install', 'usage@ccd', '--scope', 'user')
     if ((claude_listed() or {}).get('usage@ccd') or {}).get('version') != want:
-        return False  # tried again at the next start
+        return False  # didn't take
     keep(want)
     return not done
 
 
+def _usage_version():
+    """The version of the /usage plugin ccd.sh put next to the program ('' when there is none)."""
+    try:
+        with open(os.path.join(PLUGIN_DIR, 'usage', '.claude-plugin', 'plugin.json')) as f:
+            v = json.load(f)['version']
+        return v if isinstance(v, str) and v and ' ' not in v else ''
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+
+
 def usage_screen_off():
-    """For ccd uninstall: take the /usage plugin and its marketplace out of Claude Code, only if they are ccd's."""
-    if not ours((claude_listed('marketplace') or {}).get('ccd')):
-        return
+    """Take the /usage plugin and its marketplace out of Claude Code, only if they are ccd's (for ccd uninstall and
+    "usage_screen": false). False when Claude Code didn't answer."""
+    markets = claude_listed('marketplace')
+    if markets is None:
+        return False
+    if not ours(markets.get('ccd')):
+        return True
     if 'usage@ccd' in (claude_listed() or {}):
         claude_plugin('uninstall', 'usage@ccd')
     claude_plugin('marketplace', 'remove', 'ccd')
+    return True
 
 
 def self_update():
@@ -3061,9 +3099,12 @@ def main():
     if args[:1] and args[0] in COMMANDS:
         sys.exit(COMMANDS[args[0]](args[1:]) or 0)
     self_update()  # only chat starts: ccd's own commands (version, update, uninstall…) returned above
-    if (os.path.realpath(__file__) == os.path.realpath(PROGRAM) and sys.stdin.isatty() and sys.stderr.isatty()
-            and usage_screen()):
-        print('ccd: /usage in Claude Code now shows all your accounts.', file=sys.stderr)
+    if os.path.realpath(__file__) == os.path.realpath(PROGRAM) and sys.stdin.isatty() and sys.stderr.isatty():
+        try:
+            if usage_screen():
+                print('ccd: /usage in Claude Code now shows all your accounts.', file=sys.stderr)
+        except KeyboardInterrupt:
+            sys.exit(130)
     if called == 'ccdm':  # the same program under its other names
         args = ['--pick'] + args
     elif called == 'ccdr':

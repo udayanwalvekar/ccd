@@ -1,0 +1,136 @@
+"""Tests for the account check inside the /usage plugin (usage/hooks/register.tsx runs it as Python): which accounts
+it shows, which one is in use, when the Claude Code login is one of the added accounts, and that the checks run at
+once. Keychain and network are stand-ins: never a real token, never the real home folder.
+Run: python3 -I tests/test_usage.py"""
+import io, json, os, re, subprocess, sys, tempfile, threading, time, unittest, urllib.request
+from contextlib import redirect_stdout
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = open(os.path.join(HERE, '..', 'usage', 'hooks', 'register.tsx')).read()
+API = 'https://api.anthropic.com/v1/messages'
+SCRIPT = re.search(r"const ACCOUNTS = String\.raw`\n(.*?)\n`\n", SOURCE, re.S).group(1).replace('${API}', API)
+PYTHON = re.search(r"^const PYTHON = '(.*)'$", SOURCE, re.M).group(1).replace('\\\\', '\\')
+LATER = int(time.time()) + 3600
+
+
+class Headers(dict):
+    pass
+
+
+class Answer:
+    def __init__(self, headers=None, body=b''):
+        self.headers, self.body = Headers(headers or {}), body
+
+    def read(self, *_):
+        return self.body
+
+
+def limits(org, five, week):
+    return {'anthropic-ratelimit-unified-status': 'allowed', 'anthropic-organization-id': org,
+            'anthropic-ratelimit-unified-5h-utilization': str(five), 'anthropic-ratelimit-unified-5h-reset': str(LATER),
+            'anthropic-ratelimit-unified-7d-utilization': str(week), 'anthropic-ratelimit-unified-7d-reset': str(LATER)}
+
+
+class AccountCheck(unittest.TestCase):
+    def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0):
+        """login: the Claude Code login's token (None = none in the Keychain; 'expired:<tok>' = past its expiry).
+        added: [(key, label, plan, token)]. answers: token -> headers. Returns the JSON the drawing gets."""
+        home = tempfile.mkdtemp(prefix='ccd-usage-test-')
+        os.makedirs(os.path.join(home, '.config', 'ccd'))
+        with open(os.path.join(home, '.config', 'ccd', 'config.json'), 'w') as f:
+            json.dump({'accounts': [{'key': k, 'label': l, 'plan': p} for k, l, p, _ in added]}, f)
+        if claude_json is not None:
+            with open(os.path.join(home, '.claude.json'), 'w') as f:
+                json.dump(claude_json, f)
+        keychain = {('ccd', k): t for k, _, _, t in added}
+        if login:
+            expired = login.startswith('expired:')
+            keychain[('Claude Code-credentials', None)] = json.dumps({'claudeAiOauth': {
+                'accessToken': login.split(':')[-1], 'rateLimitTier': 'default_claude_max_20x',
+                'expiresAt': (time.time() + (-60 if expired else 3600)) * 1000}})
+        answers = answers or {}
+
+        def security(cmd, **_):
+            service = cmd[cmd.index('-s') + 1]
+            account = cmd[cmd.index('-a') + 1] if service == 'ccd' else None
+            value = keychain.get((service, account))
+            return subprocess.CompletedProcess(cmd, 0 if value else 44, value or '', '')
+
+        def urlopen(req, timeout=None):
+            time.sleep(delay)
+            token = req.headers.get('Authorization', '').split(' ')[-1]
+            if req.full_url.endswith('/profile'):
+                return Answer(body=json.dumps({'account': {'email': 'someone@example.com'}}).encode())
+            return Answer(answers[token])
+        out = io.StringIO()
+        environ = {'HOME': home, 'PING': '{}'}
+        environ.update(env or {})
+        with mock.patch.dict(os.environ, environ, clear=False), redirect_stdout(out), \
+                mock.patch('subprocess.run', security), mock.patch('urllib.request.urlopen', urlopen):
+            for name in ('CCD_ACCOUNT', 'CLAUDE_CODE_OAUTH_TOKEN', 'CCD_HOME', 'XDG_CONFIG_HOME'):
+                if name not in environ:
+                    os.environ.pop(name, None)
+            exec(compile(SCRIPT, 'register.tsx:ACCOUNTS', 'exec'), {'__name__': 'accounts'})
+        return json.loads(out.getvalue())
+
+    def test_two_people_in_one_team_are_two_rows(self):
+        """Same organisation, different figures: each person has their own limits, so neither is folded into the other."""
+        got = self.run_check(login='seat-a', added=[('b', 'Colleague seat', 100, 'seat-b')],
+                             answers={'seat-a': limits('team-org', 0.10, 0.10), 'seat-b': limits('team-org', 0.90, 0.90)},
+                             env={'CCD_ACCOUNT': 'b'})
+        self.assertEqual(got['main']['label'], 'Your Claude Code login ($200)')
+        self.assertEqual([r['label'] for r in got['rows']], ['Colleague seat ($100)'])
+        self.assertEqual(got['rows'][0]['five'], 0.90)
+        self.assertEqual(got['active'], 'b')  # the chat runs on b: the login is not marked in use
+
+    def test_the_login_that_is_an_added_account_shows_once_under_its_added_name(self):
+        got = self.run_check(login='tok-w', added=[('w', 'Work', 200, 'tok-w2')],
+                             answers={'tok-w': limits('org-w', 0.30, 0.50), 'tok-w2': limits('org-w', 0.305, 0.50)},
+                             env={'CCD_ACCOUNT': 'w'})
+        self.assertEqual(got['rows'], [])
+        self.assertEqual(got['main']['label'], 'Work ($200)')
+        self.assertEqual(got['main']['detail'], 'someone@example.com')
+        self.assertIsNone(got['active'])  # the drawing then marks the login row, which is that account, in use
+        self.assertNotIn('org', got['main'])
+
+    def test_an_expired_login_is_hidden_when_its_organisation_is_an_added_account(self):
+        got = self.run_check(login='expired:old', added=[('w', 'Work', None, 'tok-w')],
+                             answers={'tok-w': limits('org-w', 0.2, 0.2)},
+                             claude_json={'oauthAccount': {'organizationUuid': 'org-w'}})
+        self.assertIsNone(got['main'])
+        self.assertTrue(got['same'])
+        self.assertEqual(got['active'], 'w')
+        other = self.run_check(login='expired:old', added=[('w', 'Work', None, 'tok-w')],
+                               answers={'tok-w': limits('org-w', 0.2, 0.2)},
+                               claude_json={'oauthAccount': {'organizationUuid': 'org-else'}})
+        self.assertIn('login expired', other['main']['error'])
+
+    def test_in_use_follows_the_token_of_a_plain_claude_start(self):
+        got = self.run_check(added=[('a', 'A', None, 'tok-a'), ('b', 'B', None, 'tok-b')],
+                             answers={'tok-a': limits('o1', 0.1, 0.1), 'tok-b': limits('o2', 0.2, 0.2)},
+                             env={'CLAUDE_CODE_OAUTH_TOKEN': 'tok-b'})
+        self.assertIsNone(got['main'])
+        self.assertEqual(got['active'], 'b')
+        self.assertEqual([r['label'] for r in got['rows']], ['A', 'B'])
+
+    def test_the_accounts_are_checked_at_once(self):
+        added = [('k%d' % i, 'K%d' % i, None, 'tok-%d' % i) for i in range(5)]
+        started = time.time()
+        got = self.run_check(login='tok-main', added=added, delay=0.4,
+                             answers=dict({'tok-main': limits('om', 0, 0)}, **{'tok-%d' % i: limits('o%d' % i, 0, 0) for i in range(5)}))
+        self.assertEqual(len(got['rows']), 5)
+        self.assertLess(time.time() - started, 1.5)  # 7 calls of 0.4 s one after another would take 2.8 s
+
+    def test_the_python_line_uses_the_python_ccd_runs_on(self):
+        home = tempfile.mkdtemp(prefix='ccd-usage-test-')
+        os.makedirs(os.path.join(home, '.local', 'share', 'ccd'))
+        with open(os.path.join(home, '.local', 'share', 'ccd', 'ccd'), 'w') as f:
+            f.write('#!%s -I\nprint(1)\n' % sys.executable)
+        r = subprocess.run(['/bin/sh', '-c', PYTHON, 'sh', 'import sys; print(sys.executable, sys.flags.isolated)'],
+                           env={'HOME': home, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+        self.assertEqual(r.stdout.split(), [sys.executable, '1'])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

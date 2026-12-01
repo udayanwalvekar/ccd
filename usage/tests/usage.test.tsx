@@ -83,3 +83,18 @@ test('/usage shows an expired login once, under the name of the added account it
   expect(out.text).not.toContain('Your Claude Code login')
   expect(out.text).toContain('- Work ($100) · ID 0a1b2c3d [in use]: 5-hour 20%')
 })
+
+test('/usage draws a name holding ": " or " · " whole, with its badge and bars', async ($, on) => {
+  const data = { active: 'alt', main: null, same: true, rows: [{ key: 'alt', label: 'Work: alt · 2', five: 0.4, fiveReset: now + 3600 }] }
+  on('process.run', () => ran(JSON.stringify(data)))
+  on('command.run', () => ({ text: 'BUILT-IN' }))
+  const out = await $.command.run(USAGE)
+  const ui = await $.ui.mount({
+    plugin: 'usage', surface: 'terminal', component: 'CommandOutput', requestId: 'r3',
+    props: { command: 'usage', args: '', text: 'usage: ' + out.text!, isErrored: false },
+  })
+  expect((await ui.find({ type: 'Text', text: /^Work:/ }))?.text).toBe('Work: alt · 2')
+  expect((await ui.find({ type: 'Text', text: / in use / }))?.text).toBe(' in use ')
+  expect((await ui.find({ type: 'Text', text: /^40%$/ }))?.text).toBe('40%')
+  await ui.unmount()
+})
