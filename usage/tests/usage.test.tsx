@@ -121,12 +121,43 @@ test('/usage typed while a turn runs opens a panel instead of text nobody would 
   await ui.unmount()
 })
 
-test('/usage while a turn runs, with no room for a panel, hands over to the built-in', async ($, on) => {
+test('/usage while a turn runs, with no room for a panel, closes it and hands over to the built-in', async ($, on) => {
+  const closed: unknown[] = []
   on('turn.start', () => ({ turnId: 't1' }))
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'no-surface' } }))
+  on('ui.close', (_, e) => { closed.push(e); return { value: undefined } })
   on('command.run', () => ({ text: 'BUILT-IN' }))
   await $.turn.start(TURN)
   expect((await $.command.run(USAGE)).text).toBe('BUILT-IN')
+  expect(closed).toHaveLength(1) // the unplaced panel doesn't wait to be drawn later, saying "Checking" forever
+})
+
+test('the docked panel, 35 columns wide, keeps every account on its own short rows', async ($, on) => {
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('process.run', () => ran(JSON.stringify({ ...ACCOUNTS, main: { key: 'main', label: 'Your Claude Code login ($200)', detail: 'someone@example.com', week: 1, weekReset: now + 6 * 86400 + 82800 } })))
+  on('command.run', () => ({ text: 'BUILT-IN' }))
+  await $.turn.start(TURN)
+  await $.command.run(USAGE)
+  const ui = await $.ui.mount({
+    plugin: 'usage', surface: 'terminal', component: 'Pane', requestId: 'usage',
+    props: { title: 'Claude usage', isFocused: true, bodyColumns: 35, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  })
+  expect(await ui.find({ type: 'Text', text: /someone@example.com|ID 0a1b2c3d/ })).toBeUndefined() // no room for IDs
+  expect((await ui.find({ type: 'Text', text: /^Weekly/ }))?.text).toBe('Weekly  ')
+  expect((await ui.find({ type: 'Text', text: /^100%$/ }))?.text).toBe('100%')
+  expect((await ui.find({ type: 'Text', text: /^6d 23h$/ }))?.text).toBe('6d 23h')
+  await ui.unmount()
+})
+
+test('the panel says it is checking until the answer is in', async ($, on) => {
+  on('state.get', () => ({ value: { value: '', version: 1 } }))
+  const ui = await $.ui.mount({
+    plugin: 'usage', surface: 'terminal', component: 'Pane', requestId: 'usage',
+    props: { title: 'Claude usage', isFocused: true, bodyColumns: 60, placement: 'inline', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  })
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('Checking your accounts…')
+  await ui.unmount()
 })
 
 test('/usage after the turn has ended prints its card in the chat again', async ($, on) => {

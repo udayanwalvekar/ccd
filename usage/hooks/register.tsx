@@ -162,7 +162,7 @@ async function collect($: EngineInterface): Promise<{ rows: Row[]; checked: stri
     rows.push(
       res && res.headers['anthropic-ratelimit-unified-status'] !== undefined
         ? { label: LOGIN, inUse: true, ...fromHeaders(res.headers) }
-        : { label: LOGIN, inUse: true, error: res ? `HTTP ${res.status}` : 'not signed in' },
+        : { label: LOGIN, inUse: true, error: res ? `HTTP ${res.status}` : auth ? 'no answer' : 'not signed in' },
     )
   }
   for (const r of backups.rows) rows.push({ ...r, inUse: backups.active === r.key })
@@ -285,7 +285,7 @@ function card(els: Els, data: { checked: string; accounts: Account[] }, cols: nu
               <Text>{l.name.replace(/ limit$/, '') + '  '}</Text>
               <Text bold color={tip(l.p)}>{`${l.p}%`}</Text>
             </Box>
-            <Text dimColor>{l.reset.replace(/^resets in /, '')}</Text>
+            <Text dimColor wrap="truncate-end">{l.reset.replace(/^resets in /, '')}</Text>
           </Box>
         : <Box flexDirection="row" width={W} justifyContent="space-between">
             <Text>{l.name}</Text>
@@ -333,13 +333,13 @@ const SHOWN = { plugin: 'usage', key: 'shown' } as const // what the panel draws
 export const register: Register = on => {
   // Whether the main conversation's turn is running now. (The session's own state reads busy while any command
   // runs, so it can't tell.) A subagent's turns don't count.
-  let turning = false
+  const turning = new Set<string>()
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) turning = true
+    if (e.agentId === undefined) turning.add(e.turnId)
     return next(e)
   })
   on('turn.complete', ($, e, next) => {
-    if (e.agentId === undefined) turning = false
+    if (e.agentId === undefined) turning.delete(e.turnId)
     return next(e)
   })
 
@@ -347,12 +347,15 @@ export const register: Register = on => {
   on('command.run', { command: 'usage' }, async ($, e, next) => {
     let opened = false
     try {
-      if (!turning) return { text: asText(await collect($)) }
+      if (!turning.size) return { text: asText(await collect($)) }
       // While a turn runs, a command's text goes only to the model, so nothing would show: like the built-in,
       // open a panel over the prompt instead (Esc closes it), and leave the transcript and the model out of it.
       await $.state.set(SHOWN, '')
-      opened = (await $.ui.open({ id: PANE, title: 'Claude usage', focus: true, closeOnEscape: true })).isPlaced
-      if (!opened) return next(e)
+      opened = true // from here on a failure closes it: an open that isn't placed still waits, undrawn
+      if (!(await $.ui.open({ id: PANE, title: 'Claude usage', focus: true, closeOnEscape: true })).isPlaced) {
+        await $.ui.close({ id: PANE }).catch(() => undefined)
+        return next(e)
+      }
       await $.state.set(SHOWN, asText(await collect($)))
       return {}
     } catch {
@@ -372,7 +375,8 @@ export const register: Register = on => {
     const { Box, Text } = els
     const { value = '' } = await $.state.get(SHOWN)
     const data = value ? parse(value) : null
-    if (!data) return <Box paddingX={1}><Text dimColor>Checking your accounts…</Text></Box>
+    if (!value) return <Box paddingX={1}><Text dimColor>Checking your accounts…</Text></Box>
+    if (!data) return <Box paddingX={1}><Text>{value}</Text></Box>
     return card(els, data, e.props.bodyColumns, true)
   })
 }
