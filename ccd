@@ -278,7 +278,7 @@ def soonest(a):
     if a.get('unchecked'):
         return (0, 0, 0)
     reset = a.get('week_reset') or 0
-    return (2, -max(reset - time.time(), 0), tokens_left(a)) if reset else (1, 0, tokens_left(a))
+    return (2, -reset, tokens_left(a)) if reset else (1, 0, tokens_left(a))  # no clock: equal resets tie exactly
 
 
 def best(ok, floor=START_FLOOR):
@@ -390,9 +390,15 @@ def bar(used, width):
     return out
 
 
-def frame(rws, at, cols, lines):
+def marked(rws, who='ccd'):
+    """The row the list marks and opens on: the one ccd would pick; for Codex (cx) still the one with most room."""
+    free = [r for r in rws if not r['blocked']]
+    return best(free) if who == 'ccd' else max(free, key=room, default=None)
+
+
+def frame(rws, at, cols, lines, who='ccd'):
     """The whole screen as lines of (text, style) pieces: a card per account, or one line each if short."""
-    pick = best([r for r in rws if not r['blocked']])
+    pick = marked(rws, who)
     teal, dim, bold = colour(STOPS[0]), '2', '1'
     tall = lines >= 4 * len(rws) + 5
     width = max(10, min(28, cols - 46))
@@ -402,7 +408,7 @@ def frame(rws, at, cols, lines):
         head = [('  ❯ ' if on else '    ', teal + ';1'), ('%d  ' % (i + 1), dim if off else teal if on else ''),
                 (r['label'], dim if off else bold if on else '')]
         note = [('   at its limit', dim)] if off else [('   not checked', dim)] if r.get('unchecked') else \
-            [("   ccd's pick", teal)] if r is pick else []
+            [("   ccd's pick" if who == 'ccd' else '   most room', teal)] if r is pick else []
         limits = limits_of(r)
         if r.get('unchecked'):
             out += [head + note] + ([[('       signs in again as a chat starts on it', dim)], []] if tall else [])
@@ -944,7 +950,8 @@ def room_elsewhere(account, want=None, avoid=()):
         accts = others(accts, key)
     pick = best([a for a in others(accts, account)
                  if 'five' in a and not a['blocked'] and (not want or a.get('plan') == want)], MOVE_FLOOR)
-    note_pick('move', pick, accts)
+    if pick:  # while nothing has room this runs every few minutes: no line each time
+        note_pick('move', pick, accts)
     return pick
 
 
@@ -1139,7 +1146,8 @@ class Menu:
     """The ccdm screen, drawn on the terminal itself (/dev/tty) on its spare screen, so the shell looks
     as it did once he has chosen. Raises OSError / termios.error when there is no terminal to ask in."""
 
-    def __init__(self, note='Checking your accounts…'):
+    def __init__(self, note='Checking your accounts…', who='ccd'):
+        self.who = who  # 'cx' for the Codex list, which still marks the account with the most room
         self.fd = os.open('/dev/tty', os.O_RDWR)
         self.old = termios.tcgetattr(self.fd)
         try:
@@ -1195,10 +1203,10 @@ class Menu:
         # Keys typed before the list was on screen are dropped: the rows and their numbers depend on which
         # accounts answered, so a number typed blind could start an account he did not mean.
         termios.tcflush(self.fd, termios.TCIFLUSH)
-        at = rws.index(best([r for r in rws if not r['blocked']]))
+        at = rws.index(marked(rws, self.who))
         while True:
             size = os.get_terminal_size(self.fd)
-            self.show(frame(rws, at, size.columns, size.lines))
+            self.show(frame(rws, at, size.columns, size.lines, self.who))
             at, act = press(rws, at, self.key())
             if act:
                 return rws[at] if act == 'go' else None
@@ -1616,8 +1624,7 @@ def usage_lines(accts, cols, me='ccd'):
     width = max(10, min(28, cols - 44))
     out = [[], [('  ✦  ', teal), ('Your %s accounts' % ('Codex' if me == 'cx' else 'Claude'), '1')], []]
     rws = rows(accts)
-    free = [r for r in rws if not r['blocked']]
-    pick = best(free) if me == 'ccd' else max(free, key=room, default=None)
+    pick = marked(rws, 'ccd' if me == 'ccd' else 'cx')
     tag = "   ccd's pick" if me == 'ccd' else '   most room'
     for i, r in enumerate(rws):
         note = [('   at its limit', dim)] if r['blocked'] else [(tag, teal)] if r is pick and len(rws) > 1 else []
@@ -2685,7 +2692,7 @@ def cx_main(called, args):
     accts, menu, pick = codex_accounts(), None, None
     if manual:
         try:
-            menu = Menu('Checking your Codex accounts…')
+            menu = Menu('Checking your Codex accounts…', who='cx')
         except (OSError, termios.error):
             print('cxm: no terminal to ask in; picking the account with the most room', file=sys.stderr)
     checking = True

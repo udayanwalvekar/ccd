@@ -40,6 +40,16 @@ class Pick(unittest.TestCase):
         at = time.time() + 30 * H  # the same reset time, to the second
         accts = [acct('a', week=.5, week_reset=at), acct('b', week=.2, week_reset=at)]
         self.assertEqual(ccd.best(accts)['key'], 'b')
+        self.assertEqual(ccd.best(accts[::-1])['key'], 'b')  # in either order
+
+    def test_the_codex_list_still_marks_most_room(self):
+        rws = [acct('x', week=.9, resets_in=1), acct('y', week=.1, resets_in=100)]
+        self.assertEqual(ccd.marked(rws)['key'], 'x')
+        self.assertEqual(ccd.marked(rws, 'cx')['key'], 'y')
+        text = lambda who: '\n'.join(''.join(p for p, _ in l) for l in ccd.frame(rws, 0, 80, 30, who))
+        self.assertIn("ccd's pick", text('ccd'))
+        self.assertIn('most room', text('cx'))
+        self.assertNotIn("ccd's pick", text('cx'))
 
     def test_a_carried_chat_needs_5000_and_never_goes_nowhere_unchecked(self):
         three = acct('three', week=.97, resets_in=3)
