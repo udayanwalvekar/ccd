@@ -361,7 +361,7 @@ class ExpiredLogin(unittest.TestCase):
         self.assertTrue(a['unchecked'])
         self.assertEqual(ccd.room(a), 0.5)
 
-    def test_it_is_used_once_the_checked_accounts_are_half_full(self):
+    def test_it_is_used_only_when_no_checked_account_has_room(self):
         def pick(other_used):
             accts = [{'key': 'main', 'label': 'L', 'token': 'x', 'plan': 200, 'expired': True},
                      {'key': 'work', 'label': 'W', 'token': TOKEN, 'plan': 200}]
@@ -376,9 +376,10 @@ class ExpiredLogin(unittest.TestCase):
             env = ex.call_args.args[2]
             return env['CCD_ACCOUNT'], err.getvalue()
         self.assertEqual(pick(0.2)[0], 'work')
-        who, said = pick(0.7)
-        self.assertEqual(who, 'main')
-        self.assertIn('not checked', said)
+        self.assertEqual(pick(0.7)[0], 'work')  # before 5 Dec it took the login once work was half full
+        who, said = pick(0.995)  # 500 tokens left on work: under the 2,000 floor, but still checked and not empty
+        self.assertEqual(who, 'work')
+
 
     def test_the_list_says_not_checked_instead_of_empty_bars(self):
         rws = [dict(key='main', label='Your login', five=0.0, week=0.0, blocked=False, unchecked=True),

@@ -11,14 +11,14 @@ curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/ccd/main/ccd.sh | ba
 ccd does three main things:
 
 1. **It always starts Claude Code in dangerously mode.** No permission prompts. Claude doesn't stop to ask you before it runs a command or changes a file.
-2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd starts every chat on the account with the most usage left.
+2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd starts every chat on the account whose weekly limit resets soonest, so usage that would otherwise expire unused gets used first (see below).
 3. **When one account runs out, ccd moves your chat to another one by itself.** You don't start a new chat. Claude still has the whole conversation, in the same window.
 
 It also gives you a bunch of customisations, listed below.
 
 | Type | What it does |
 |---|---|
-| `ccd` | Starts a chat on the account with the most usage left. |
+| `ccd` | Starts a chat on the account whose week resets soonest, so no usage goes to waste. |
 | `ccdm` | Shows all your accounts and how much is left on each. You pick one. |
 | `ccdr` | Shows your recent chats. You pick a chat, then an account, and it carries on there. |
 | `ccd 200` | Only uses your $200 accounts. `ccd 100` only uses your $100 ones. Works with `ccdm` and `ccdr` too. |
@@ -29,6 +29,10 @@ It also gives you a bunch of customisations, listed below.
 | `ccd update` | Gets the newest ccd right now. You rarely need it: ccd updates itself (see below). Your accounts stay. |
 | `ccd uninstall` | Removes ccd and the accounts you added. |
 | `CCD_AUTO=0 ccd` | Starts a chat that won't move by itself. |
+
+### Which account a chat goes to
+
+Usage is wasted when an account's week resets with usage still left on it. So ccd uses first the account whose week resets soonest, as long as it has some left. To weigh accounts against each other, each counts as a size: $200 plan = 100,000 tokens, $100 plan = 50,000 (an estimate). An account with less than 2,000 left is passed over, unless every account is that low; then the one with the most left. A chat moving off a full account needs 5,000 left on the next one. An account whose week hasn't started yet waits its turn (none of its usage can expire), and when two weeks reset at the same time, the one with more left goes first. Every pick is written to `~/.config/ccd/picks.log`.
 
 Anything else you type goes straight to Claude Code, like `ccd --model opus` (except `--help` and `--version`, which ccd answers itself). A chat started that way won't move by itself.
 
@@ -83,7 +87,7 @@ Some tasks are really long and need the usage of a $200 plan, not a $100 one. So
 
 And sometimes I just want to pick the account myself. So I added `ccdm` (m = manual).
 
-<img src="docs/ccdm.png" width="760" alt="ccdm: your accounts with their 5-hour and weekly limits; the one with the most room is highlighted, a full one is greyed out">
+<img src="docs/ccdm.png" width="760" alt="ccdm: your accounts with their 5-hour and weekly limits; the one ccd would pick is highlighted, a full one is greyed out">
 
 For the rare time I want to move a chat by hand, there's `ccdr` (r = resume): pick the chat, then the account.
 
@@ -91,7 +95,7 @@ For the rare time I want to move a chat by hand, there's `ccdr` (r = resume): pi
 
 ## In scripts
 
-A script can run `ccd -p "..."` like `claude -p`. It starts on the account with the most room, but nothing moves it if it stops at a limit. To try again on another account, set `CCD_SKIP` (empty the first time). ccd then prints which account it used, as `ccd-account=<name>` on stderr. If the call stops at a limit, run it again with `CCD_SKIP=<that name>` (comma-separated as they add up). Those accounts are passed over. With `CCD_SKIP` set, ccd never falls back to your usual login: if no account has room it starts nothing and exits with code 75, and if it can't check any account it exits with code 1.
+A script can run `ccd -p "..."` like `claude -p`. It starts on the account ccd would pick, but nothing moves it if it stops at a limit. To try again on another account, set `CCD_SKIP` (empty the first time). ccd then prints which account it used, as `ccd-account=<name>` on stderr. If the call stops at a limit, run it again with `CCD_SKIP=<that name>` (comma-separated as they add up). Those accounts are passed over. With `CCD_SKIP` set, ccd never falls back to your usual login: if no account has room it starts nothing and exits with code 75, and if it can't check any account it exits with code 1.
 
 ## How the move works
 

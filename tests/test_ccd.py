@@ -83,8 +83,8 @@ class ScriptSkip(unittest.TestCase):
 
     def test_first_try_says_which_account(self):
         call, code, err = self.run_skip('')
-        self.assertEqual(picked(call), 'team100')
-        self.assertIn('ccd-account=team100', err)
+        self.assertEqual(picked(call), 'b200')
+        self.assertIn('ccd-account=b200', err)
 
     def test_retry_skips_the_account_that_stopped(self):
         call, code, err = self.run_skip('team100')
@@ -140,9 +140,9 @@ class ScriptSkip(unittest.TestCase):
 class PlanFilter(unittest.TestCase):
     MIX = [acct('team100', 100, five=0.05), acct('a200', 200, five=0.70), acct('b200', 200, five=0.10, week=0.30)]
 
-    def test_plain_ccd_picks_most_room_across_all_plans(self):
+    def test_plain_ccd_picks_most_tokens_across_all_plans(self):
         call, code, _ = run([], self.MIX)
-        self.assertEqual(picked(call), 'team100')
+        self.assertEqual(picked(call), 'b200')  # no reset times: most tokens left; team100's 95% of 50,000 < b200's 70% of 100,000
 
     def test_200_never_picks_a_100_account(self):
         call, code, _ = run(['200'], self.MIX)
@@ -253,9 +253,9 @@ class ChooseByHand(unittest.TestCase):
         self.assertEqual(picked(call), 'main')
         self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', call.args[2])
 
-    def test_no_terminal_falls_back_to_most_room(self):
+    def test_no_terminal_falls_back_to_what_ccd_would_pick(self):
         call, _, err = run(['--pick'], self.MIX, OSError)
-        self.assertEqual(picked(call), 'team100')
+        self.assertEqual(picked(call), 'b200')
         self.assertIn('no terminal to ask in', err)
 
     def test_ctrl_c_while_still_checking_leaves_at_once(self):
@@ -295,7 +295,7 @@ class ChooseByHand(unittest.TestCase):
     def test_plain_ccd_never_opens_the_menu(self):
         menu = FakeMenu(lambda rws: self.fail('menu opened'))
         call, _, _ = run([], self.MIX, menu)
-        self.assertEqual(picked(call), 'team100')
+        self.assertEqual(picked(call), 'b200')
         self.assertEqual(menu.closed, 0)
 
 
@@ -388,7 +388,7 @@ class MenuScreen(unittest.TestCase):
     def test_shows_every_account_its_numbers_and_the_marker(self):
         got = '\n'.join(self.screen(2, 100, 40))
         for want in ("1  Sam's Max plan ($200)", '2  Team account ($100)   at its limit',
-                     "❯ 3  Alex's account ($200)   most room", ' 12%', ' 37%', '  3%'):
+                     "❯ 3  Alex's account ($200)   ccd's pick", ' 12%', ' 37%', '  3%'):
             self.assertIn(want, got)
         self.assertEqual(got.count('❯'), 1)
 
