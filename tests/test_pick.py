@@ -51,6 +51,15 @@ class Pick(unittest.TestCase):
         self.assertIn('most room', text('cx'))
         self.assertNotIn("ccd's pick", text('cx'))
 
+    def test_ccdr_list_marks_only_where_the_chat_may_go(self):
+        rws = [acct('stopped', week=.5, resets_in=1), acct('other', week=.2, resets_in=50)]
+        self.assertEqual(ccd.marked(rws)['key'], 'stopped')
+        self.assertEqual(ccd.marked(rws, only={'other'})['key'], 'other')
+        self.assertEqual(ccd.marked(rws, 'cx', only={'stopped'})['key'], 'stopped')  # cxr too: within what it may use
+        self.assertEqual(ccd.marked(rws, only={'gone'})['key'], 'stopped')  # nothing listed matches: as before
+        text = '\n'.join(''.join(p for p, _ in l) for l in ccd.frame(rws, 1, 80, 30, 'ccd', {'other'}))
+        self.assertIn("other   ccd's pick", text)
+
     def test_a_carried_chat_needs_5000_and_never_goes_nowhere_unchecked(self):
         three = acct('three', week=.97, resets_in=3)
         self.assertEqual(ccd.best([three, acct('big', week=.3, resets_in=40)], ccd.MOVE_FLOOR)['key'], 'big')

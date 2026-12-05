@@ -87,7 +87,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -438,15 +438,17 @@ def bar(used, width):
     return out
 
 
-def marked(rws, who='ccd'):
-    """The row the list marks and opens on: the one ccd would pick; for Codex (cx) still the one with most room."""
+def marked(rws, who='ccd', only=None):
+    """The row the list marks and opens on: the one ccd would pick; for Codex (cx) still the one with most room.
+    `only`: the accounts a chat may go to (ccdr, cxr: not back onto the one it stopped on), when any is listed."""
     free = [r for r in rws if not r['blocked']]
+    free = [r for r in free if r['key'] in only] or free if only else free
     return best(free) if who == 'ccd' else max(free, key=room, default=None)
 
 
-def frame(rws, at, cols, lines, who='ccd'):
+def frame(rws, at, cols, lines, who='ccd', only=None):
     """The whole screen as lines of (text, style) pieces: a card per account, or one line each if short."""
-    pick = marked(rws, who)
+    pick = marked(rws, who, only)
     teal, dim, bold = colour(STOPS[0]), '2', '1'
     tall = lines >= 4 * len(rws) + 5
     width = max(10, min(28, cols - 46))
@@ -1196,6 +1198,7 @@ class Menu:
 
     def __init__(self, note='Checking your accounts…', who='ccd'):
         self.who = who  # 'cx' for the Codex list, which still marks the account with the most room
+        self.only = None  # keys of the accounts the chat may go to (ccdr, cxr), set before choose
         self.fd = os.open('/dev/tty', os.O_RDWR)
         self.old = termios.tcgetattr(self.fd)
         try:
@@ -1251,10 +1254,10 @@ class Menu:
         # Keys typed before the list was on screen are dropped: the rows and their numbers depend on which
         # accounts answered, so a number typed blind could start an account he did not mean.
         termios.tcflush(self.fd, termios.TCIFLUSH)
-        at = rws.index(marked(rws, self.who))
+        at = rws.index(marked(rws, self.who, self.only))
         while True:
             size = os.get_terminal_size(self.fd)
-            self.show(frame(rws, at, size.columns, size.lines, self.who))
+            self.show(frame(rws, at, size.columns, size.lines, self.who, self.only))
             at, act = press(rws, at, self.key())
             if act:
                 return rws[at] if act == 'go' else None
@@ -2755,6 +2758,7 @@ def cx_main(called, args):
             orgs = {o for o in (was.get('org'), None if chat['account'] else chat.get('creator')) if o}
             ok = [a for a in ok if a['key'] != chat['account'] and a.get('org') not in orgs] or ok
         if menu and ok:
+            menu.only = {a['key'] for a in ok}
             pick = menu.choose(rows(accts))
             if pick is None:
                 sys.exit(130)
@@ -3260,6 +3264,7 @@ def main():
         if carry:
             ok = elsewhere(ok, accts, chat)
         if menu and ok:
+            menu.only = {a['key'] for a in ok}
             pick = menu.choose(rows(accts))
             if pick is None:
                 sys.exit(130)  # he backed out: start nothing
