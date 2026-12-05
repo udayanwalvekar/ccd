@@ -485,7 +485,7 @@ class AutoMove(Folders):
                 mock.patch.object(ccd, 'codex_ps_table', return_value='1 1 0 codex'), \
                 mock.patch.object(ccd, 'codex_shell_load', return_value=cpu), \
                 mock.patch.object(ccd, 'codex_room_elsewhere', return_value=room_to), \
-                mock.patch.object(ccd, 'GRACE', -5), mock.patch.object(ccd, 'CPU_WINDOW', 0), \
+                mock.patch.object(ccd, 'CPU_WINDOW', 0), \
                 mock.patch.object(ccd.os, 'kill') as kill:
             ccd.codex_watch(4242, 'main', self.main, None, move, stop)
         return move, kill

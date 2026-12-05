@@ -39,7 +39,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -858,7 +858,6 @@ def carry_words(chat, extra):
 # ---- the automatic move: ccd stays behind the chat and carries it over when it stops at a limit --------
 WATCH_EVERY = 3  # seconds between looks at the chat
 WATCH_TAIL = 1 << 18  # bytes of the chat file read at each look that finds it changed
-GRACE = 20  # seconds a chat sits at its limit before it is moved: he may be reading the message
 RETRY = 300  # seconds between account checks while no account has room
 AVOID = 3600  # seconds a chat keeps away from an account it stopped on (one model's limit hides in the figures)
 MIN_ROOM = 0.05  # an account this close to full is not worth a move: each move re-reads the whole chat at full price
@@ -985,7 +984,7 @@ def watch(pid, account, want, move, stop, stopped_on=None):
                 quiet, retry_at = None, 0
                 continue
             now = time.time()
-            if now - chat['when'] < GRACE or live.get('status') == 'busy':
+            if live.get('status') == 'busy':
                 continue
             if live.get('status') == 'shell':  # it has a background command: a render is left to finish,
                 table = ps_table()  # a preview server or a waiting loop is not waited for
@@ -2911,8 +2910,6 @@ def codex_watch(pid, account, home, want, move, stop, stopped_on=None, known=Non
                 quiet, retry_at = None, 0
                 continue
             now = time.time()
-            if now - st['when'] < GRACE:
-                continue
             table = codex_ps_table()  # a command it left running (a build) is left to finish; a server it uses is not
             if table is None or (codex_shell_load(table, pid) > CPU_BUSY and now - st['when'] < CODEX_BUSY_MAX):
                 quiet = None

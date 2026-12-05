@@ -61,7 +61,7 @@ ccd updates itself, like Claude Code. About once a day, when you start a chat, i
 
 Codex keeps each login in a folder of its own, so every account you add gets one: `~/.codex-<name>`. It links `config.toml`, `AGENTS.md`, `rules`, `skills` and your chats (`sessions`) to your usual `~/.codex`, so every account works the same, and every chat is in one place, like Claude's: plain `codex resume` finds it whichever account it ran on. Already have a signed-in `~/.codex-<name>` folder? `cx add <name>` uses it, and moves its chats into `~/.codex/sessions` (a chat that is in both keeps its newer copy; the older one goes to `~/.codex/sessions-older-copies`).
 
-ccd never reads a Codex token: it asks Codex itself (`codex app-server`) how much is left. A move reopens the same chat on the new account, and Codex sends the carry-on note by itself. The move works like ccd's: it waits 20 seconds, waits for a command that's still working, and checks again every 5 minutes if no account has room.
+ccd never reads a Codex token: it asks Codex itself (`codex app-server`) how much is left. A move reopens the same chat on the new account, and Codex sends the carry-on note by itself. The move works like ccd's: it waits for a command that's still working, and checks again every 5 minutes if no account has room.
 
 Want Codex's own approvals back? Add `"codex_args": []` to `~/.config/ccd/config.json`. Your own `--sandbox`, `--ask-for-approval` or `--approve-for-me` also replaces the default for that chat.
 
@@ -99,7 +99,7 @@ A script can run `ccd -p "..."` like `claude -p`. It starts on the account ccd w
 
 ## How the move works
 
-- ccd waits 20 seconds first, so you can read the limit message.
+- ccd moves the chat as soon as it stops at its limit. The reopened chat says which account it came from and why.
 - It does the same when Claude stops with "Your organization has disabled Claude subscription access for Claude Code": that account can't go on either.
 - If the chat has a command still working, like a build, it waits until that's done. Something that just sits there, like a preview server, isn't waited for: it stops with the move, and Claude is told to restart it.
 - If no account has room, the chat stays as it is, and ccd checks again every 5 minutes.

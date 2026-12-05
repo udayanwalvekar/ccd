@@ -1193,12 +1193,11 @@ class Watching(unittest.TestCase):
         self.assertEqual((move['id'], move['to']['key'], move['why']), ('chat-1', 'ultra', 'off'))
         self.assertEqual(sent, [(4242, signal.SIGTERM)])
 
-    def test_it_waits_a_moment_after_the_limit_so_he_can_read_the_message(self):
-        looks_in_grace = int(ccd.GRACE / ccd.WATCH_EVERY) - 1
-        move, sent, count = self.rig(looks=looks_in_grace, stopped_at=0)
-        self.assertEqual((move, sent, count['room']), ({}, [], 0))
-        move, sent, _ = self.rig(looks=looks_in_grace + 6, stopped_at=0)
+    def test_it_moves_on_the_first_look_after_the_limit(self):
+        # no wait to read the limit message (his call, 5 Dec 2026): the reopened chat says why it moved
+        move, sent, count = self.rig(looks=1, stopped_at=0)
         self.assertEqual(sent, [(4242, signal.SIGTERM)])
+        self.assertEqual(count['room'], 1)
 
     def test_a_limit_from_before_this_window_opened_is_history(self):
         # a chat just reopened on a new account still ENDS with the old limit message until its first answer lands:
