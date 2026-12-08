@@ -11,14 +11,14 @@ curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/ccd/main/ccd.sh | ba
 ccd does three main things:
 
 1. **It always starts Claude Code in dangerously mode.** No permission prompts. Claude doesn't stop to ask you before it runs a command or changes a file.
-2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd starts every chat on the account whose weekly limit resets soonest, so usage that would otherwise expire unused gets used first (see below).
+2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd spreads your chats over them, with more going to the accounts whose weekly limit resets sooner, so usage that would otherwise expire unused gets used (see below).
 3. **When one account runs out, ccd moves your chat to another one by itself.** You don't start a new chat. Claude still has the whole conversation, in the same window.
 
 It also gives you a bunch of customisations, listed below.
 
 | Type | What it does |
 |---|---|
-| `ccd` | Starts a chat on the account whose week resets soonest, so no usage goes to waste. |
+| `ccd` | Starts a chat on one of your accounts: spread over them, more on one that resets sooner. |
 | `ccdm` | Shows all your accounts and how much is left on each. You pick one. |
 | `ccdr` | Shows your recent chats. You pick a chat, then an account, and it carries on there. |
 | `ccd 200` | Only uses your $200 accounts. `ccd 100` only uses your $100 ones. Works with `ccdm` and `ccdr` too. |
@@ -32,7 +32,7 @@ It also gives you a bunch of customisations, listed below.
 
 ### Which account a chat goes to
 
-Usage is wasted when an account's week resets with usage still left on it. So ccd uses first the account whose week resets soonest, as long as it has some left. To weigh accounts against each other, each counts as a size: $200 plan = 100,000 tokens, $100 plan = 50,000 (an estimate). An account with less than 2,000 left is passed over, unless every account is that low; then the one with the most left. A chat moving off a full account needs 5,000 left on the next one. An account whose week hasn't started yet waits its turn (none of its usage can expire), and when two weeks reset at the same time, the one with more left goes first. Every pick is written to `~/.config/ccd/picks.log`.
+Usage is wasted when an account's week resets with usage still left on it. But sending every chat to the account that resets soonest piles them all on one account until it is empty. So ccd splits your chats: each one goes to an account by chance, in proportion to how fast that account has to be used for nothing to be left over (what it has left, divided by the hours until its week resets). An account that resets sooner, or has more left, gets more chats. An account in the last 48 hours of its week goes first, soonest reset first, until it is used up. To weigh accounts against each other, each counts as a size: $200 plan = 100,000 tokens, $100 plan = 50,000 (an estimate). An account with less than 2,000 left is passed over, unless every account is that low; then the one with the most left. A chat moving off a full account needs 5,000 left on the next one. An account whose week hasn't started yet counts as a full week away. In `ccdm`, "ccd's pick" marks the account a chat is likeliest to go to. Every pick is written to `~/.config/ccd/picks.log`.
 
 Anything else you type goes straight to Claude Code, like `ccd --model opus` (except `--help` and `--version`, which ccd answers itself). A chat started that way won't move by itself.
 

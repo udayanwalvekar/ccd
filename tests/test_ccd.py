@@ -17,6 +17,18 @@ ccd.CLAUDE = os.path.join(os.environ['CCD_HOME'], 'no-such-claude')  # never the
 ccd.FLAGS = ['--dangerously-skip-permissions']  # what most of these tests were written with (a setting, off by default)
 
 
+def setUpModule():
+    # chats are split between accounts by chance (tests/test_pick.py); the tests here are about everything else, so
+    # in this file a chat always goes to the account with the biggest share
+    global _no_chance
+    _no_chance = mock.patch.object(ccd.random, 'choices', lambda some, weights: [max(zip(weights, some), key=lambda p: p[0])[1]])
+    _no_chance.start()
+
+
+def tearDownModule():
+    _no_chance.stop()
+
+
 def acct(key, plan, five=0.0, week=0.0, blocked=False, reachable=True):
     a = {'key': key, 'label': key, 'token': 'tok-' + key, 'plan': plan}
     if reachable:
