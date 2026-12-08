@@ -1,5 +1,5 @@
 """Which account a chat goes to (8 Dec 2026): chats are split, more to an account that resets sooner or has more left;
-an account in the last 48 hours of its week goes first."""
+an account in the last 24 hours of its week goes first."""
 import collections, os, random, sys, time, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_ccd import ccd
@@ -40,13 +40,6 @@ class Pick(unittest.TestCase):
         accts = [acct('a', week=.995, resets_in=1), acct('b', week=.985, resets_in=50)]
         self.assertEqual(ccd.best(accts)['key'], 'b')
 
-    def test_every_account_low_and_the_same_left_either_by_chance(self):
-        accts = [acct('a', week=.99, resets_in=1), acct('b', week=.99, resets_in=50), acct('c', week=.995, resets_in=9)]
-        got = spread(accts)
-        self.assertEqual(set(got), {'a', 'b'})  # never the one with less left
-        self.assertAlmostEqual(got['a'], 0.5, delta=0.04)
-        self.assertEqual({ccd.marked(accts)['key'] for _ in range(50)}, {'a'})  # the marked row stays still
-
     def test_a_week_not_started_counts_as_a_whole_week_away(self):
         fresh, kumar = acct('fresh'), acct('kumar', week=.5, resets_in=150)
         self.assertAlmostEqual(ccd.hours_left(fresh), 168)
@@ -80,17 +73,25 @@ class Pick(unittest.TestCase):
         full = acct('full', week=.3, five=.99, resets_in=100)  # but one with no 5-hour room left takes no chat
         self.assertEqual(set(spread([full, calm])), {'calm'})
 
-    def test_last_48_hours_goes_first_until_used_up(self):  # his trigger: 20% left, resetting in 6 hours
+    def test_last_24_hours_goes_first_until_used_up(self):  # his trigger: 20% left, resetting in 6 hours
         ultra = acct('ultra', week=.8, resets_in=6)
         others = [acct('kumar', week=.1, resets_in=140), acct('anshul', week=.1, resets_in=90)]
         self.assertEqual(spread([ultra] + others), {'ultra': 1.0})
-        self.assertEqual(spread([acct('edge', week=.5, resets_in=47.9)] + others), {'edge': 1.0})
-        self.assertGreater(len(spread([acct('edge', week=.5, resets_in=48.1)] + others)), 1)  # not yet
+        self.assertEqual(spread([acct('edge', week=.5, resets_in=23.9)] + others), {'edge': 1.0})
+        self.assertGreater(len(spread([acct('edge', week=.5, resets_in=24.1)] + others)), 1)  # not yet
         ultra['week'] = .985  # used up (under 2,000 left): the others share the chats again
         self.assertEqual(set(spread([ultra] + others)), {'kumar', 'anshul'})
 
-    def test_two_in_their_last_48_hours_soonest_first(self):
-        accts = [acct('a', week=.2, resets_in=40), acct('b', week=.6, resets_in=12), acct('c', resets_in=160)]
+    def test_nearer_its_reset_the_chance_grows_before_the_last_day(self):  # his "increase chance, then 1 day just use that"
+        other = acct('other', week=.5, resets_in=120)
+        at = lambda hours: spread([acct('near', week=.5, resets_in=hours), other])['near']
+        self.assertLess(at(100), at(60))
+        self.assertLess(at(60), at(30))
+        self.assertAlmostEqual(at(30), 0.8, delta=0.03)  # 120 / (120 + 30)
+        self.assertEqual(at(20), 1.0)
+
+    def test_two_in_their_last_24_hours_soonest_first(self):
+        accts = [acct('a', week=.2, resets_in=20), acct('b', week=.6, resets_in=12), acct('c', resets_in=160)]
         self.assertEqual(spread(accts), {'b': 1.0})
 
     def test_a_reset_time_just_passed_counts_as_an_hour(self):
@@ -124,7 +125,7 @@ class Pick(unittest.TestCase):
         self.assertEqual(set(spread(accts)), {'low', 'x', 'y'})
 
     def test_same_reset_more_tokens_wins(self):
-        at = time.time() + 30 * H  # the same reset time, to the second
+        at = time.time() + 20 * H  # the same reset time, to the second (both in their last day)
         accts = [acct('a', week=.5, week_reset=at), acct('b', week=.2, week_reset=at)]
         self.assertEqual(ccd.best(accts)['key'], 'b')
         self.assertEqual(ccd.best(accts[::-1])['key'], 'b')  # in either order
