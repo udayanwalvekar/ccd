@@ -44,8 +44,8 @@ def run_named():
     argv = getattr(sys, 'orig_argv', None)  # Python 3.10+: the words Python itself was started with
     name = 'cx' if os.path.basename(sys.argv[0] if sys.argv else '') in ('cx', 'cxm', 'cxr') else 'ccd'
     if sys.platform != 'darwin' or not argv or os.path.basename(argv[0]) in ('ccd', 'cx') \
-            or not getattr(sys, '_framework', ''):
-        return
+            or not getattr(sys, '_framework', '') or not (sys.argv and os.path.isfile(sys.argv[0])):
+        return  # (a program read from a pipe can't be read twice: no restart)
     app = os.path.join(sys.prefix, 'Resources', 'Python.app', 'Contents', 'MacOS', 'Python')
     if os.access(app, os.X_OK):
         try:
