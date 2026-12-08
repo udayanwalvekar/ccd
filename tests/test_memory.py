@@ -80,20 +80,54 @@ class Memory(unittest.TestCase):
         self.assertEqual(set(d), {'second', 'personal_200', 'kumar', 'anshul-g'})  # the lapsed login has no figures
         self.assertAlmostEqual(d['personal_200']['week'], .61)
 
+    def recalled(self, now=NOW, **figures):
+        ccd.remember([dict({'key': 'k', 'five': 0.0, 'week': 0.0, 'org': 'o'}, **figures)], now=now)
+        return ccd.recall([{'key': 'k', 'error': ccd.NO_ANSWER}], now=NOW)[0]
+
     def test_a_limit_whose_reset_has_passed_counts_as_fresh(self):
-        ccd.remember([{'key': 'k', 'five': .99, 'week': .99, 'five_reset': NOW - 60, 'week_reset': NOW + 10 * H,
-                       'blocked': True, 'org': 'o'}], now=NOW - 2 * H)
-        a = ccd.recall([{'key': 'k', 'error': ccd.NO_ANSWER}], now=NOW)[0]
+        a = self.recalled(NOW - 2 * H, five=.4, week=.6, five_reset=NOW - 60, week_reset=NOW + 10 * H)
         self.assertEqual(a['five'], 0.0)        # its 5 hours reset a minute ago
-        self.assertAlmostEqual(a['week'], .99)  # its week has not
-        self.assertFalse(a['blocked'])
+        self.assertAlmostEqual(a['week'], .6)   # its week has not
         self.assertNotIn('error', a)
 
-    def test_figures_over_a_week_old_are_not_used(self):
-        ccd.remember([{'key': 'k', 'five': .1, 'week': .1, 'org': 'o'}], now=NOW - 8 * 24 * H)
-        a = ccd.recall([{'key': 'k', 'error': ccd.NO_ANSWER}], now=NOW)[0]
-        self.assertEqual(a.get('error'), ccd.NO_ANSWER)
-        self.assertNotIn('five', a)
+    def test_a_full_week_stays_full_when_only_the_5_hours_reset(self):  # review finding 3
+        a = self.recalled(NOW - 2 * H, five=.3, week=1.0, blocked=True, five_reset=NOW - 60, week_reset=NOW + 72 * H)
+        self.assertTrue(a['blocked'])
+
+    def test_a_full_5_hours_is_free_again_once_they_reset(self):
+        a = self.recalled(NOW - 2 * H, five=1.0, week=.4, blocked=True, five_reset=NOW - 60, week_reset=NOW + 72 * H)
+        self.assertFalse(a['blocked'])
+
+    def test_a_full_week_is_free_again_once_it_resets(self):
+        a = self.recalled(NOW - 2 * H, five=.3, week=1.0, blocked=True, five_reset=NOW + H, week_reset=NOW - 60)
+        self.assertFalse(a['blocked'])
+        self.assertEqual(a['week'], 0.0)
+
+    def test_figures_over_a_week_old_count_with_every_limit_fresh(self):  # review: a week-old cut-off brought 7 Dec back
+        a = self.recalled(NOW - 9 * 24 * H, five=.9, week=.9, blocked=True, five_reset=NOW - 9 * 24 * H + H,
+                          week_reset=NOW - 3 * 24 * H)
+        self.assertEqual((a['five'], a['week'], a['blocked']), (0.0, 0.0, False))
+
+    def test_with_the_internet_on_an_account_that_did_not_answer_is_left_out(self):  # review finding 2
+        ccd.remember([{'key': 'slow', 'five': 0.0, 'week': .1, 'week_reset': NOW + H, 'org': 'o'}], now=NOW - H)
+        accts = ccd.recall([{'key': 'fast', 'five': .1, 'week': .2, 'blocked': False},
+                            {'key': 'slow', 'error': ccd.NO_ANSWER}], now=NOW)
+        self.assertEqual(accts[1].get('error'), ccd.NO_ANSWER)
+        self.assertNotIn('five', accts[1])
+
+    def test_an_account_refused_since_is_dropped_from_memory(self):  # review finding 1
+        ccd.remember([{'key': 'dead', 'five': .1, 'week': .1}, {'key': 'off', 'five': .1, 'week': .1},
+                      {'key': 'flaky', 'five': .1, 'week': .1}], now=NOW - H)
+        ccd.remember([{'key': 'dead', 'error': ccd.REVOKED},
+                      {'key': 'off', 'error': 'its organisation has switched Claude Code off', 'off': True},
+                      {'key': 'flaky', 'error': 'error 529'}])
+        self.assertEqual(set(json.load(open(ccd.USAGE))), {'flaky'})  # a passing server error is not a refusal
+
+    def test_a_move_never_goes_by_kept_figures(self):  # review finding 4: no internet = no move, as before
+        ccd.remember([{'key': 'b', 'five': 0.0, 'week': .1, 'org': 'o'}], now=NOW - 5 * 24 * H)
+        accts = [{'key': 'a', 'label': 'a', 'token': 't', 'plan': 200}, {'key': 'b', 'label': 'b', 'token': 't', 'plan': 200}]
+        with mock.patch.object(ccd, 'accounts', return_value=accts), mock.patch.object(ccd, 'ping', side_effect=offline):
+            self.assertIsNone(ccd.room_elsewhere('a'))
 
     def test_a_real_refusal_is_never_covered_up(self):
         ccd.remember([{'key': 'k', 'five': .1, 'week': .1, 'org': 'o'}], now=NOW - H)

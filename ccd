@@ -35,7 +35,7 @@ Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts 
 permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list).
 """
 import datetime, glob, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
-import time, tty
+import math, time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -51,7 +51,7 @@ CONFIG = os.path.join(HOME, 'config.json')
 TOKENS = os.path.join(HOME, 'tokens.json')  # only where there is no Keychain (CCD_TOKEN_STORE=file)
 USAGE = os.path.join(HOME, 'usage.json')  # each account's last answered figures (no tokens), for a start with no internet
 NO_ANSWER = 'no answer (is the internet on?)'
-MEMORY_DAYS = 7  # older figures than this are not used: past a week every limit has reset, and the account may be gone
+REVOKED = 'the token was revoked or has run out'
 SECURITY = '/usr/bin/security'
 SERVICE = 'ccd'  # Keychain items: service "ccd", account = the account's key
 TOKEN_RE = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}')
@@ -184,7 +184,7 @@ def ping(acct):
             except Exception:
                 why = ''
             acct['error'] = ('its organisation has switched Claude Code off' if why == 'oauth_not_allowed_for_organization'
-                             else 'the token was revoked or has run out' if e.code in (401, 403) else 'error %d' % e.code)
+                             else REVOKED if e.code in (401, 403) else 'error %d' % e.code)
             if why == 'oauth_not_allowed_for_organization':  # the refusal still names the organisation
                 acct['off'], acct['org'] = True, h.get('anthropic-organization-id')
     except Exception:
@@ -215,25 +215,37 @@ def remember(accts, now=None):
     now = now or time.time()
     fresh = {a['key']: dict({k: a.get(k) for k in ('five', 'week', 'five_reset', 'week_reset', 'blocked', 'org')}, at=now)
              for a in accts if 'five' in a and not a.get('unchecked') and not a.get('remembered')}
-    if not fresh:
-        return accts
-    try:
+    refused = {a['key'] for a in accts if a.get('off') or a.get('error') == REVOKED}  # never brought back offline
+    if fresh or refused:
         d = read_usage()
-        d.update(fresh)
+        if fresh or refused & set(d):
+            d.update(fresh)
+            write_usage({k: v for k, v in d.items() if k not in refused})
+    return accts
+
+
+def write_usage(d):
+    """In one go: chats starting at the same moment each write their own file, then swap it in."""
+    tmp = '%s.%d.tmp' % (USAGE, os.getpid())
+    try:
         os.makedirs(HOME, mode=0o700, exist_ok=True)
-        tmp = '%s.%d.tmp' % (USAGE, os.getpid())  # chats starting at the same moment never write the same file
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
             json.dump(d, f)
         os.replace(tmp, USAGE)
     except (OSError, TypeError, ValueError):
-        pass
-    return accts
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def recall(accts, now=None):
-    """An account that got no answer (no internet) gets its last figures back, if they are under a week old. A limit
-    whose reset time has passed since counts as fresh. Any other error (a token that stopped working, Claude Code off
-    for its organisation) is a real answer and stays."""
+    """When no account answered at all (no internet, as just after the Mac starts), each one that got no answer gets
+    its last figures back. A limit whose reset time has passed since counts as fresh, so old figures are never too
+    old to use. If any account answered, the internet is on: one that didn't is left out, as before. Any other error
+    (a token that stopped working, Claude Code off for its organisation) is a real answer and stays."""
+    if any('five' in a and not a.get('unchecked') for a in accts):
+        return accts
     now = now or time.time()
     d = None
     for a in accts:
@@ -242,19 +254,22 @@ def recall(accts, now=None):
         d = read_usage() if d is None else d
         m = d.get(a['key'])
         try:
-            if not m or not 0 <= now - float(m['at']) <= MEMORY_DAYS * 86400:
-                continue
+            at = float(m['at'])
             five, five_reset, week, week_reset = (float(m.get(k) or 0) for k in ('five', 'five_reset', 'week', 'week_reset'))
+            if not (0 <= now - at and all(map(math.isfinite, (at, five, five_reset, week, week_reset)))):
+                continue
         except (TypeError, ValueError, KeyError):
             continue
-        rolled = False
+        blocked = bool(m.get('blocked'))
         if five_reset and five_reset <= now:
-            five, five_reset, rolled = 0.0, 0, True
+            if five >= week:  # the 5 hours were the tighter limit: that is what reset
+                blocked = False
+            five, five_reset = 0.0, 0
         if week_reset and week_reset <= now:
-            week, week_reset, rolled = 0.0, 0, True
+            week, week_reset, blocked = 0.0, 0, False
         a.pop('error', None)
         a.update(five=five, week=week, five_reset=five_reset, week_reset=week_reset, org=m.get('org'),
-                 blocked=bool(m.get('blocked')) and not rolled, remembered=float(m['at']))
+                 blocked=blocked, remembered=at)
     return accts
 
 
@@ -262,15 +277,11 @@ def forget(key):
     """`ccd remove`: its figures go with it (another account added later under the same name starts clean)."""
     d = read_usage()
     if d.pop(key, None) is not None:
-        try:
-            with open(os.open(USAGE, os.O_WRONLY | os.O_TRUNC), 'w') as f:
-                json.dump(d, f)
-        except OSError:
-            pass
+        write_usage(d)
 
 
-def known(accts):
-    """After the checks: keep what answered, fill in what got no answer, then settle (see settle)."""
+def with_memory(accts):
+    """After the checks at a start: keep what answered; with no internet, use what was kept; then settle."""
     return settle(recall(remember(accts)))
 
 
@@ -1027,7 +1038,7 @@ def room_elsewhere(account, want=None, avoid=()):
     ago (`avoid`), or None. `want` keeps to his plan."""
     accts = accounts()
     with ThreadPoolExecutor(len(accts) or 1) as pool:
-        accts = known(list(pool.map(ping, accts)))
+        accts = settle(remember(list(pool.map(ping, accts))))  # a move needs today's figures, never kept ones
     for key in avoid:
         accts = others(accts, key)
     pick = best([a for a in others(accts, account)
@@ -1741,7 +1752,7 @@ def cmd_accounts(args):
     accts = accounts()
     if accts:
         with ThreadPoolExecutor(len(accts)) as pool:
-            accts = known(list(pool.map(ping, accts)))
+            accts = with_memory(list(pool.map(ping, accts)))
     cols = shutil.get_terminal_size((80, 24)).columns
     print('\n'.join(paint(l, cols) for l in usage_lines(accts, cols)))
     return 0
@@ -1881,7 +1892,8 @@ def cmd_uninstall(args):
                 break
     usage_screen_off()
     for name in ('config.json', 'tokens.json', 'moves.log', 'picks.log', 'config.json.tmp', 'tokens.json.tmp',
-                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen', 'usage-screen-tried'):
+                 'update-checked', 'updated', 'update.log', 'codex-chats.log', 'names', 'usage-screen', 'usage-screen-tried',
+                 'usage.json') + tuple(os.path.basename(f) for f in glob.glob(USAGE + '.*.tmp')):
         try:
             os.unlink(os.path.join(HOME, name))
         except OSError:
@@ -3289,7 +3301,7 @@ def main():
     try:
         pool = ThreadPoolExecutor(len(accts) or 1)
         try:
-            accts = known(list(pool.map(ping, accts)))
+            accts = with_memory(list(pool.map(ping, accts)))
         finally:
             pool.shutdown(wait=not menu, cancel_futures=True)  # with the list up, Ctrl-C must not wait for slow checks
         checking = False

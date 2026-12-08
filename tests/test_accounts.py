@@ -451,9 +451,10 @@ class ExpiredLoginTwin(unittest.TestCase):
         accts[0].pop('unchecked')
         self.assertEqual(self.keys(accts, 'org-t'), ['main', 'team'])
 
-    def test_every_check_goes_through_settle(self):  # since 1.4.3 by way of known(): remember, recall, then settle
+    def test_every_check_goes_through_settle(self):  # since 1.4.3 by way of with_memory(): remember, recall, then settle
         src = open(os.path.join(os.path.dirname(__file__), '..', 'ccd')).read()
-        self.assertEqual(src.count('pool.map(ping, accts)'), src.count('known(list(pool.map(ping, accts)))'))
+        self.assertEqual(src.count('pool.map(ping, accts)'), src.count('with_memory(list(pool.map(ping, accts)))')
+                         + src.count('settle(remember(list(pool.map(ping, accts))))'))
         self.assertIn('return settle(recall(remember(accts)))', src)
 
 
@@ -636,6 +637,13 @@ class SelfUpdate(Clean):
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(ccd.cmd_uninstall(['--yes']), 0)
         self.assertEqual(slept, [1])
+        self.assertFalse(os.path.exists(ccd.HOME))
+
+    def test_uninstall_takes_the_kept_figures_too(self):  # 1.4.3: usage.json and any half-written copy
+        ccd.remember([{'key': 'k', 'five': .1, 'week': .1}])
+        open(ccd.USAGE + '.123.tmp', 'w').close()
+        with mock.patch.object(sys, 'argv', ['/nowhere/ccd']), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(ccd.cmd_uninstall(['--yes']), 0)
         self.assertFalse(os.path.exists(ccd.HOME))
 
     def test_the_same_or_an_older_version_is_never_installed(self):
