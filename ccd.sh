@@ -365,7 +365,7 @@ def best(ok, floor=START_FLOOR, chance=random):
     """The account a chat goes to, of these (all answered, none at its limit), or None. One in the last LAST_HOURS of
     its week first (soonest reset first); otherwise by chance, each in proportion to its share. `chance=None`: no
     chance, the one with the biggest share (the row a list marks must not jump about). For a new chat, if none has
-    `floor` tokens left: the checked one with the most left, then a login not checked. A chat carried over
+    `floor` tokens left: the checked one with the most left (the same left: either, by chance), then a login not checked. A chat carried over
     (floor=MOVE_FLOOR) goes nowhere rather than onto an account that low or not checked."""
     enough, now = once([a for a in ok if tokens_left(a) >= floor]), time.time()  # one clock: equal accounts tie exactly
     if enough:
@@ -378,7 +378,10 @@ def best(ok, floor=START_FLOOR, chance=random):
     if floor > START_FLOOR:
         return None
     checked = [a for a in ok if not a.get('unchecked')]
-    return max(checked, key=tokens_left) if checked else (ok[0] if ok else None)
+    if not checked:
+        return ok[0] if ok else None
+    most = [a for a in checked if tokens_left(a) == max(map(tokens_left, checked))]
+    return most[0] if chance is None or len(most) == 1 else chance.choice(most)  # the same left: either, by chance
 
 
 def how_full(a):

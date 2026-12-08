@@ -40,6 +40,13 @@ class Pick(unittest.TestCase):
         accts = [acct('a', week=.995, resets_in=1), acct('b', week=.985, resets_in=50)]
         self.assertEqual(ccd.best(accts)['key'], 'b')
 
+    def test_every_account_low_and_the_same_left_either_by_chance(self):
+        accts = [acct('a', week=.99, resets_in=1), acct('b', week=.99, resets_in=50), acct('c', week=.995, resets_in=9)]
+        got = spread(accts)
+        self.assertEqual(set(got), {'a', 'b'})  # never the one with less left
+        self.assertAlmostEqual(got['a'], 0.5, delta=0.04)
+        self.assertEqual({ccd.marked(accts)['key'] for _ in range(50)}, {'a'})  # the marked row stays still
+
     def test_a_week_not_started_counts_as_a_whole_week_away(self):
         fresh, kumar = acct('fresh'), acct('kumar', week=.5, resets_in=150)
         self.assertAlmostEqual(ccd.hours_left(fresh), 168)
