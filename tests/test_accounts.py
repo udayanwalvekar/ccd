@@ -451,9 +451,10 @@ class ExpiredLoginTwin(unittest.TestCase):
         accts[0].pop('unchecked')
         self.assertEqual(self.keys(accts, 'org-t'), ['main', 'team'])
 
-    def test_every_check_goes_through_settle(self):
+    def test_every_check_goes_through_settle(self):  # since 1.4.3 by way of known(): remember, recall, then settle
         src = open(os.path.join(os.path.dirname(__file__), '..', 'ccd')).read()
-        self.assertEqual(src.count('pool.map(ping, accts)'), src.count('settle(list(pool.map(ping, accts)))'))
+        self.assertEqual(src.count('pool.map(ping, accts)'), src.count('known(list(pool.map(ping, accts)))'))
+        self.assertIn('return settle(recall(remember(accts)))', src)
 
 
 class EveryAccountFull(unittest.TestCase):

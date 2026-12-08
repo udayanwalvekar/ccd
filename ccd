@@ -39,7 +39,7 @@ import time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.4.2'
+VERSION = '1.4.3'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -49,6 +49,9 @@ HOME = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOM
                                                   'ccd')
 CONFIG = os.path.join(HOME, 'config.json')
 TOKENS = os.path.join(HOME, 'tokens.json')  # only where there is no Keychain (CCD_TOKEN_STORE=file)
+USAGE = os.path.join(HOME, 'usage.json')  # each account's last answered figures (no tokens), for a start with no internet
+NO_ANSWER = 'no answer (is the internet on?)'
+MEMORY_DAYS = 7  # older figures than this are not used: past a week every limit has reset, and the account may be gone
 SECURITY = '/usr/bin/security'
 SERVICE = 'ccd'  # Keychain items: service "ccd", account = the account's key
 TOKEN_RE = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}')
@@ -185,7 +188,7 @@ def ping(acct):
             if why == 'oauth_not_allowed_for_organization':  # the refusal still names the organisation
                 acct['off'], acct['org'] = True, h.get('anthropic-organization-id')
     except Exception:
-        acct['error'] = 'no answer (is the internet on?)'
+        acct['error'] = NO_ANSWER
         return acct
     if h.get('anthropic-ratelimit-unified-status'):
         f = lambda k: float(h.get('anthropic-ratelimit-unified-' + k) or 0)
@@ -194,6 +197,81 @@ def ping(acct):
         acct['org'] = h.get('anthropic-organization-id')
         acct['blocked'] = h.get('anthropic-ratelimit-unified-status') == 'rejected'
     return acct
+
+
+
+def read_usage():
+    try:
+        with open(USAGE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(accts, now=None):
+    """Keep the figures of every account that answered (never its token), so that a start with no internet, such as
+    seconds after the Mac starts, still picks the account it would have picked, not the one login it can't check."""
+    now = now or time.time()
+    fresh = {a['key']: dict({k: a.get(k) for k in ('five', 'week', 'five_reset', 'week_reset', 'blocked', 'org')}, at=now)
+             for a in accts if 'five' in a and not a.get('unchecked') and not a.get('remembered')}
+    if not fresh:
+        return accts
+    try:
+        d = read_usage()
+        d.update(fresh)
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        tmp = '%s.%d.tmp' % (USAGE, os.getpid())  # chats starting at the same moment never write the same file
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump(d, f)
+        os.replace(tmp, USAGE)
+    except (OSError, TypeError, ValueError):
+        pass
+    return accts
+
+
+def recall(accts, now=None):
+    """An account that got no answer (no internet) gets its last figures back, if they are under a week old. A limit
+    whose reset time has passed since counts as fresh. Any other error (a token that stopped working, Claude Code off
+    for its organisation) is a real answer and stays."""
+    now = now or time.time()
+    d = None
+    for a in accts:
+        if a.get('error') != NO_ANSWER:
+            continue
+        d = read_usage() if d is None else d
+        m = d.get(a['key'])
+        try:
+            if not m or not 0 <= now - float(m['at']) <= MEMORY_DAYS * 86400:
+                continue
+            five, five_reset, week, week_reset = (float(m.get(k) or 0) for k in ('five', 'five_reset', 'week', 'week_reset'))
+        except (TypeError, ValueError, KeyError):
+            continue
+        rolled = False
+        if five_reset and five_reset <= now:
+            five, five_reset, rolled = 0.0, 0, True
+        if week_reset and week_reset <= now:
+            week, week_reset, rolled = 0.0, 0, True
+        a.pop('error', None)
+        a.update(five=five, week=week, five_reset=five_reset, week_reset=week_reset, org=m.get('org'),
+                 blocked=bool(m.get('blocked')) and not rolled, remembered=float(m['at']))
+    return accts
+
+
+def forget(key):
+    """`ccd remove`: its figures go with it (another account added later under the same name starts clean)."""
+    d = read_usage()
+    if d.pop(key, None) is not None:
+        try:
+            with open(os.open(USAGE, os.O_WRONLY | os.O_TRUNC), 'w') as f:
+                json.dump(d, f)
+        except OSError:
+            pass
+
+
+def known(accts):
+    """After the checks: keep what answered, fill in what got no answer, then settle (see settle)."""
+    return settle(recall(remember(accts)))
 
 
 def login():
@@ -297,7 +375,8 @@ def best(ok, floor=START_FLOOR):
 def how_full(a):
     if a.get('unchecked'):
         return 'not checked: it signs in again as the chat starts'
-    return ', '.join('%s %d%% used' % (n, round(u * 100)) for n, u, _ in limits_of(a))
+    return ', '.join('%s %d%% used' % (n, round(u * 100)) for n, u, _ in limits_of(a)) + (
+        '; no internet, figures from %s' % ago(time.time() - a['remembered']) if a.get('remembered') else '')
 
 
 def limits_of(a):
@@ -411,6 +490,8 @@ def frame(rws, at, cols, lines, who='ccd', only=None):
                 (r['label'], dim if off else bold if on else '')]
         note = [('   at its limit', dim)] if off else [('   not checked', dim)] if r.get('unchecked') else \
             [("   ccd's pick" if who == 'ccd' else '   most room', teal)] if r is pick else []
+        if r.get('remembered'):
+            note = note + [('   from %s' % ago(time.time() - r['remembered']), dim)]
         limits = limits_of(r)
         if r.get('unchecked'):
             out += [head + note] + ([[('       signs in again as a chat starts on it', dim)], []] if tall else [])
@@ -946,7 +1027,7 @@ def room_elsewhere(account, want=None, avoid=()):
     ago (`avoid`), or None. `want` keeps to his plan."""
     accts = accounts()
     with ThreadPoolExecutor(len(accts) or 1) as pool:
-        accts = settle(list(pool.map(ping, accts)))
+        accts = known(list(pool.map(ping, accts)))
     for key in avoid:
         accts = others(accts, key)
     pick = best([a for a in others(accts, account)
@@ -1630,6 +1711,8 @@ def usage_lines(accts, cols, me='ccd'):
     tag = "   ccd's pick" if me == 'ccd' else '   most room'
     for i, r in enumerate(rws):
         note = [('   at its limit', dim)] if r['blocked'] else [(tag, teal)] if r is pick and len(rws) > 1 else []
+        if r.get('remembered'):
+            note = note + [('   no internet: from %s' % ago(time.time() - r['remembered']), dim)]
         if r.get('unchecked'):
             out += [[('    ', ''), (r['label'], '1')], [('       not checked: it signs in again as a chat starts on it', dim)], []]
             continue
@@ -1658,7 +1741,7 @@ def cmd_accounts(args):
     accts = accounts()
     if accts:
         with ThreadPoolExecutor(len(accts)) as pool:
-            accts = settle(list(pool.map(ping, accts)))
+            accts = known(list(pool.map(ping, accts)))
     cols = shutil.get_terminal_size((80, 24)).columns
     print('\n'.join(paint(l, cols) for l in usage_lines(accts, cols)))
     return 0
@@ -1676,6 +1759,7 @@ def cmd_remove(args):
                                                              or 'none added yet'))
     key, label, plan = hit[0]
     token_del(key)
+    forget(key)
     d = settings()
     d['accounts'] = [a for a in d.get('accounts') or [] if not (isinstance(a, dict) and a.get('key') == key)]
     save_settings(d)
@@ -3205,7 +3289,7 @@ def main():
     try:
         pool = ThreadPoolExecutor(len(accts) or 1)
         try:
-            accts = settle(list(pool.map(ping, accts)))
+            accts = known(list(pool.map(ping, accts)))
         finally:
             pool.shutdown(wait=not menu, cancel_futures=True)  # with the list up, Ctrl-C must not wait for slow checks
         checking = False
