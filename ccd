@@ -277,17 +277,28 @@ def tokens_left(a):
     return 0 if a.get('unchecked') else round(SIZE.get(a.get('plan'), 100_000) * room(a))
 
 
-def hours_left(a):
+def hours_left(a, now=None):
     """Hours until the account's week resets, never under one. A week not started yet (no reset time) has a whole
     week ahead of it."""
     reset = a.get('week_reset') or 0
-    return max((reset - time.time()) / 3600, 1.0) if reset else float(WEEK_HOURS)
+    return max((reset - (now or time.time())) / 3600, 1.0) if reset else float(WEEK_HOURS)
 
 
-def share(a):
+def share(a, now=None):
     """How much of the new chats an account gets, against the others: the tokens it must lose each hour to be empty
     at its reset."""
-    return tokens_left(a) / hours_left(a)
+    return tokens_left(a) / hours_left(a, now)
+
+
+def once(accts):
+    """Each real account one time. The keychain login is often one of the added tokens too (same organisation and
+    the same figures, as in rows()); listed twice, that account would get twice the chats."""
+    out = []
+    for a in accts:
+        if not any(a.get('org') and r.get('org') == a['org'] and abs(r['five'] - a['five']) < 0.02
+                   and abs(r['week'] - a['week']) < 0.02 for r in out):
+            out.append(a)
+    return out
 
 
 def soonest(a):
@@ -305,14 +316,14 @@ def best(ok, floor=START_FLOOR, chance=random):
     chance, the one with the biggest share (the row a list marks must not jump about). For a new chat, if none has
     `floor` tokens left: the checked one with the most left, then a login not checked. A chat carried over
     (floor=MOVE_FLOOR) goes nowhere rather than onto an account that low or not checked."""
-    enough = [a for a in ok if tokens_left(a) >= floor]
+    enough, now = once([a for a in ok if tokens_left(a) >= floor]), time.time()  # one clock: equal accounts tie exactly
     if enough:
-        last = [a for a in enough if a.get('week_reset') and hours_left(a) <= LAST_HOURS]
+        last = [a for a in enough if a.get('week_reset') and hours_left(a, now) <= LAST_HOURS]
         if last:
             return max(last, key=soonest)
         if chance is None:
-            return max(enough, key=lambda a: (share(a),) + soonest(a))
-        return chance.choices(enough, [share(a) for a in enough])[0]
+            return max(enough, key=lambda a: (share(a, now),) + soonest(a))
+        return chance.choices(enough, [share(a, now) for a in enough])[0]
     if floor > START_FLOOR:
         return None
     checked = [a for a in ok if not a.get('unchecked')]

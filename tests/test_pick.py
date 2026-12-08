@@ -88,6 +88,20 @@ class Pick(unittest.TestCase):
         self.assertEqual({ccd.marked(accts)['key'] for _ in range(200)}, {'anshul'})
         self.assertEqual({ccd.marked(accts[::-1])['key'] for _ in range(200)}, {'anshul'})
 
+    def test_an_exact_tie_does_not_jump_either(self):
+        at = time.time() + 100 * H
+        accts = [acct('a', week=.3, week_reset=at), acct('b', week=.3, week_reset=at)]
+        self.assertEqual(len({ccd.marked(accts)['key'] for _ in range(5000)}), 1)
+
+    def test_an_account_listed_twice_gets_its_chats_once(self):  # the keychain login is often an added token too
+        twin = dict(week=.5, resets_in=100, org='org-1')
+        accts = [acct('main', **twin), acct('added', **twin), acct('other', week=.5, resets_in=100, org='org-2')]
+        got = spread(accts)
+        self.assertAlmostEqual(got['other'], 0.5, delta=0.03)
+        self.assertEqual(set(got), {'main', 'other'})
+        team = [acct('me', week=.5, resets_in=100, org='team'), acct('mate', week=.2, resets_in=100, org='team')]
+        self.assertEqual(set(spread(team)), {'me', 'mate'})  # one organisation, different figures: two accounts
+
     def test_a_carried_chat_is_split_too_but_never_onto_a_low_account(self):
         accts = [acct('low', week=.96, resets_in=100), acct('x', week=.2, resets_in=100),
                  acct('y', week=.2, resets_in=120)]
