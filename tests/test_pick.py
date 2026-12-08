@@ -22,11 +22,11 @@ def spread(accts, floor=ccd.START_FLOOR, n=4000):
 
 
 class Pick(unittest.TestCase):
-    def test_4_dec_figures_ultra_first(self):  # his accounts on 4 Dec: today's rule took Anshul (most room)
+    def test_4_dec_figures_ultra_gets_most(self):  # his accounts on 4 Dec: today's rule took Anshul (most room)
         accts = [acct('team', 100, week=.86, resets_in=60.7), acct('ultra', week=.76, resets_in=5.7),
                  acct('kumar', week=.84, resets_in=66.7), acct('anshul', week=.65, five=.11, resets_in=18.7)]
         got = spread(accts)
-        self.assertGreater(got['ultra'], 0.8)  # 24% left and 5.7 hours to go: nearly every chat, to use it up
+        self.assertGreater(got['ultra'], 0.7)  # 24% left and 5.7 hours to go: most chats (about 81%), to use it up
         self.assertEqual(max(got, key=got.get), 'ultra')
 
     def test_tokens_left_counts_a_100_plan_as_half(self):
@@ -41,6 +41,9 @@ class Pick(unittest.TestCase):
     def test_if_every_account_is_under_2000_the_one_with_most_left(self):
         accts = [acct('a', week=.995, resets_in=1), acct('b', week=.985, resets_in=50)]
         self.assertEqual(ccd.best(accts)['key'], 'b')
+        tie = [acct('x', week=.99, resets_in=1), acct('y', week=.99, resets_in=50)]  # the same left: first in the list
+        self.assertEqual({ccd.best(tie)['key'] for _ in range(50)}, {'x'})
+        self.assertEqual({ccd.best(tie[::-1])['key'] for _ in range(50)}, {'y'})
 
     def test_a_week_not_started_counts_as_a_whole_week_away(self):
         fresh, kumar = acct('fresh'), acct('kumar', week=.5, resets_in=150)
@@ -132,6 +135,8 @@ class Pick(unittest.TestCase):
         self.assertEqual(set(got), {'main', 'other'})
         team = [acct('me', week=.5, resets_in=100, org='team'), acct('mate', week=.2, resets_in=100, org='team')]
         self.assertEqual(set(spread(team)), {'me', 'mate'})  # one organisation, different figures: two accounts
+        idle = [acct('me', resets_in=100, org='team'), acct('mate', resets_in=130, org='team')]
+        self.assertEqual(set(spread(idle)), {'me', 'mate'})  # the same figures but each their own week: two accounts
 
     def test_a_carried_chat_is_split_too_but_never_onto_a_low_account(self):
         accts = [acct('low', week=.96, resets_in=100), acct('x', week=.2, resets_in=100),

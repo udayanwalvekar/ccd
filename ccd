@@ -386,12 +386,14 @@ def share(a, now=None):
 
 
 def once(accts):
-    """Each real account one time. The keychain login is often one of the added tokens too (same organisation and
-    the same figures, as in rows()); listed twice, that account would get twice the chats."""
+    """Each real account one time. The keychain login is often one of the added tokens too (same organisation, the
+    same figures and the same weekly reset); listed twice, that account would get twice the chats. Two people in one
+    team have one organisation but each their own week, so their resets differ."""
     out = []
     for a in accts:
         if not any(a.get('org') and r.get('org') == a['org'] and abs(r['five'] - a['five']) < 0.02
-                   and abs(r['week'] - a['week']) < 0.02 for r in out):
+                   and abs(r['week'] - a['week']) < 0.02
+                   and abs((r.get('week_reset') or 0) - (a.get('week_reset') or 0)) < 60 for r in out):
             out.append(a)
     return out
 
