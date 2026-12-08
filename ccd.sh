@@ -82,12 +82,35 @@ falls back to your usual login: no account with room = exit 75, no account it co
 Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts with, [] for Claude Code's own
 permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list).
 """
+import os, sys
+
+
+def run_named():
+    """Run under the name ccd (cx for Codex). macOS Terminal names the program in a tab by the name it was started
+    with, so a chat's tab read "… ◂ Python". Start this same Python again under our name: only a macOS framework
+    Python (Homebrew, python.org), whose real program is Python.app, and only once; anything else = carry on as is."""
+    argv = getattr(sys, 'orig_argv', None)  # Python 3.10+: the words Python itself was started with
+    name = 'cx' if os.path.basename(sys.argv[0] if sys.argv else '') in ('cx', 'cxm', 'cxr') else 'ccd'
+    if sys.platform != 'darwin' or not argv or os.path.basename(argv[0]) in ('ccd', 'cx') \
+            or not getattr(sys, '_framework', ''):
+        return
+    app = os.path.join(sys.prefix, 'Resources', 'Python.app', 'Contents', 'MacOS', 'Python')
+    if os.access(app, os.X_OK):
+        try:
+            os.execv(app, [name] + argv[1:])
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    run_named()
+
 import datetime, glob, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
 import math, time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
