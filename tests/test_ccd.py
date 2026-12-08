@@ -103,6 +103,23 @@ class ScriptSkip(unittest.TestCase):
         self.assertEqual(picked(call), 'b200')
         self.assertIn('ccd-account=b200', err)
 
+    def test_first_pick_then_a_start_with_the_others_skipped_lands_on_the_same_account(self):
+        # how Alfred and the WhatsApp assistant start a chat (a dry pick, then the real start with every other account
+        # in CCD_SKIP). Chats are split by chance now, so only the skip keeps the two on the same account.
+        import random
+        mix = lambda: [acct('a', 200, week=0.2), acct('b', 200, week=0.3), acct('c', 100, week=0.1)]
+        seen = set()
+        for n in range(40):
+            with mock.patch.object(ccd.random, 'choices', random.Random(n).choices):  # real chance, not this file's fixed pick
+                call, code, err = self.run_skip('', mix())
+                key = re.search(r'ccd-account=(\S+)', err).group(1)
+                self.assertEqual(picked(call), key)
+                call, code, err = self.run_skip(','.join(k for k in 'abc' if k != key), mix())
+            self.assertEqual(picked(call), key)
+            self.assertIn('ccd-account=' + key, err)
+            seen.add(key)
+        self.assertEqual(seen, {'a', 'b', 'c'})  # the first picks really do differ
+
     def test_retry_skips_every_listed_account(self):
         call, code, err = self.run_skip('team100, b200')
         self.assertEqual(picked(call), 'a200')
