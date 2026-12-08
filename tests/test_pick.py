@@ -65,6 +65,14 @@ class Pick(unittest.TestCase):
         got = spread([acct('full', week=.1, resets_in=100), acct('low', week=.9, resets_in=100)])
         self.assertAlmostEqual(got['full'] / got['low'], 9, delta=1.5)
 
+    def test_the_5_hour_limit_is_no_part_of_the_weight(self):  # his call, 8 Dec: only the week counts
+        busy, calm = acct('busy', week=.3, five=.6, resets_in=100), acct('calm', week=.3, resets_in=100)
+        self.assertAlmostEqual(ccd.share(busy), ccd.share(calm), places=2)  # (two clocks a moment apart)
+        got = spread([busy, calm])
+        self.assertAlmostEqual(got['busy'], 0.5, delta=0.03)
+        full = acct('full', week=.3, five=.99, resets_in=100)  # but one with no 5-hour room left takes no chat
+        self.assertEqual(set(spread([full, calm])), {'calm'})
+
     def test_last_48_hours_goes_first_until_used_up(self):  # his trigger: 20% left, resetting in 6 hours
         ultra = acct('ultra', week=.8, resets_in=6)
         others = [acct('kumar', week=.1, resets_in=140), acct('anshul', week=.1, resets_in=90)]

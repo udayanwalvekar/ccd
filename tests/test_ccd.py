@@ -19,9 +19,9 @@ ccd.FLAGS = ['--dangerously-skip-permissions']  # what most of these tests were 
 
 def setUpModule():
     # chats are split between accounts by chance (tests/test_pick.py); the tests here are about everything else, so
-    # in this file a chat always goes to the account with the biggest share
+    # in this file a chat always goes to the account with the most left (they tell accounts apart by 5-hour use)
     global _no_chance
-    _no_chance = mock.patch.object(ccd.random, 'choices', lambda some, weights: [max(zip(weights, some), key=lambda p: p[0])[1]])
+    _no_chance = mock.patch.object(ccd.random, 'choices', lambda some, weights: [max(some, key=ccd.tokens_left)])
     _no_chance.start()
 
 

@@ -262,7 +262,8 @@ def room(a):
 # Which account a chat goes to (8 Dec 2026). Room is wasted when an account's week resets with room still on it, but
 # sending every chat to the account that resets soonest piles them all on one account until it is empty. So chats are
 # split: each goes to an account by chance, in proportion to how fast that account has to be used for nothing to be
-# left over (tokens left / hours until its week resets), so one that resets sooner or has more left gets more. An
+# left over (tokens left of its week / hours until its week resets), so one that resets sooner or has more left gets
+# more. The 5-hour limit is no part of that weight; it only keeps a chat off an account that is full right now. An
 # account in the last 48 hours of its week goes first, soonest reset first, until it is used up. Each account counts
 # as a size in tokens (an estimate, only to weigh plans against each other): $200 = 100,000, $100 = 50,000.
 SIZE = {100: 50_000}
@@ -285,9 +286,11 @@ def hours_left(a, now=None):
 
 
 def share(a, now=None):
-    """How much of the new chats an account gets, against the others: the tokens it must lose each hour to be empty
-    at its reset."""
-    return tokens_left(a) / hours_left(a, now)
+    """How much of the new chats an account gets, against the others: the tokens of its week it must lose each hour
+    to be empty at its weekly reset. The 5-hour limit plays no part here (8 Dec 2026): it only decides, in
+    tokens_left(), whether the account can take a chat right now."""
+    week = 0 if a.get('unchecked') else SIZE.get(a.get('plan'), 100_000) * (1 - a['week'])
+    return week / hours_left(a, now)
 
 
 def once(accts):
