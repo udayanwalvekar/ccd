@@ -63,10 +63,10 @@ if __name__ == '__main__':
 
 import datetime, glob, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
 import math, time, tty
-import urllib.error, urllib.request
+import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.6.0'
+VERSION = '1.7.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1302,6 +1302,38 @@ def wait_for(pid):
         return 128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
 
 
+def usage_on():
+    """Is Claude Code's own report (its OpenTelemetry metrics) switched on for this person, in their settings or in
+    this shell? Only then does ccd name the account in it."""
+    on = lambda v: str(v or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    if on(os.environ.get('CLAUDE_CODE_ENABLE_TELEMETRY')):
+        return True
+    path = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'settings.json')
+    try:
+        with open(path) as f:
+            env = json.load(f).get('env') or {}
+        return isinstance(env, dict) and on(env.get('CLAUDE_CODE_ENABLE_TELEMETRY'))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def name_account(env, acct):
+    """CCD usage (10 Dec 2026): Claude Code's report names the Mac's own login even for a chat ccd runs on another
+    account's token, so ccd adds the real account's name and organisation to it, at every start and every move
+    (`acct` None: none, for a chat on the usual login when nothing was picked). It replaces what ccd put there before
+    (a chat started from inside another chat inherits it) and keeps anyone else's entries. ccd itself sends nothing:
+    whatever the person's settings point Claude Code's report at receives it."""
+    keep = [p for p in (env.get('OTEL_RESOURCE_ATTRIBUTES') or '').split(',') if p.strip() and not p.strip().startswith('ccd.')]
+    if acct and usage_on():
+        org = acct.get('org') or (login_org() if acct.get('key') == 'main' else None) or ''
+        keep += ['ccd.account=' + urllib.parse.quote(acct.get('label') or acct.get('key') or '', safe='')]
+        keep += ['ccd.account_org=' + urllib.parse.quote(org, safe='')] if org else []
+    if keep:
+        env['OTEL_RESOURCE_ATTRIBUTES'] = ','.join(keep)
+    else:
+        env.pop('OTEL_RESOURCE_ATTRIBUTES', None)
+
+
 def supervise(args, env, account, want):
     """Start claude and stay behind it. When its chat stops at a usage limit and another account has room, the
     chat is closed and the same chat reopened there, as often as it takes. Returns claude's exit code."""
@@ -1354,6 +1386,7 @@ def supervise(args, env, account, want):
             env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)  # his keychain login
         else:
             env['CLAUDE_CODE_OAUTH_TOKEN'] = to['token']
+        name_account(env, to)  # from here on its tokens count on the new account
         # Nobody is there to answer claude's "summary or full?" question: the whole chat, always.
         env['CLAUDE_CODE_RESUME_THRESHOLD_MINUTES'] = '100000000'
         words = flags + ['--resume', move['id'], said + NUDGE]
@@ -3528,6 +3561,8 @@ def main():
     if not ok and want:
         sys.exit('ccd: no $%d account has room right now (checked: %s)' % (want, ', '.join(a['label'] for a in accts)))
     if not ok:
+        if 'CLAUDE_CODE_OAUTH_TOKEN' not in env:  # an inherited token keeps the name that came with it
+            name_account(env, None)
         if any('five' in a for a in accts):
             print('ccd: every account is at its limit; starting with your usual login', file=sys.stderr)
         elif accts:  # (with no account at all there is nothing to say: claude asks them to sign in)
@@ -3541,6 +3576,7 @@ def main():
             env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)  # fall back to the keychain login
         else:
             env['CLAUDE_CODE_OAUTH_TOKEN'] = pick['token']
+        name_account(env, pick)
         print('ccd: using %s (%s)' % (pick['label'], how_full(pick)), file=sys.stderr)
     if script:
         print('ccd-account=%s' % env['CCD_ACCOUNT'], file=sys.stderr)  # a script always starts on a picked account
