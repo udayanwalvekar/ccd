@@ -59,7 +59,7 @@ carry a chat over to another of your accounts by itself when the one it is on ru
   ccd accounts    every account with its 5-hour and weekly limits
   /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage back)
   ccd remove X    forget an account
-  ccd primary X   put more of your chats on account X than on the others (ccd primary off: none)
+  ccd primary X   optional: put more of your chats on account X than on the others (off: none)
   ccd 200 / 100   only accounts on that plan ($ a month)
   ccd update      get the newest ccd now (it also updates itself once a day; your accounts stay)
   cx              the same for Codex: cx, cxm, cxr, cx add, cx accounts (cx help)

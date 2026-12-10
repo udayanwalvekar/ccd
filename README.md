@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/ccd/main/ccd.sh | ba
 ccd does three main things:
 
 1. **It always starts Claude Code in dangerously mode** (`--permission-mode bypassPermissions`). No permission prompts. Claude doesn't stop to ask you before it runs a command or changes a file.
-2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd spreads your chats over them, with more going to the accounts whose weekly limit resets sooner, so usage that would otherwise expire unused gets used (see below). Want one account used most, like your own? Make it your primary with `ccd primary <name>`: most chats go to it, and the others take the rest and take over when it's full.
+2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd spreads your chats over them, with more going to the accounts whose weekly limit resets sooner, so usage that would otherwise expire unused gets used (see below). Want one account used most, like your own? You can make it your primary with `ccd primary <name>` (optional; without one, nothing changes): most chats go to it, and the others take the rest and take over when it's full.
 3. **When one account runs out, ccd moves your chat to another one by itself.** You don't start a new chat. Claude still has the whole conversation, in the same window.
 
 It also gives you a bunch of customisations, listed below.
@@ -26,7 +26,7 @@ It also gives you a bunch of customisations, listed below.
 | `/usage` | Inside Claude Code: all your accounts and how much is left on each, as bars, in a panel (beside the chat in fullscreen, else above the prompt; Esc closes it). ccd adds it for you. |
 | `ccd add` | Adds another account. |
 | `ccd remove <name>` | Forgets an account. |
-| `ccd primary <name>` | Makes that account your primary: most chats go to it. `ccd primary login` = your usual Claude Code login. `ccd primary off` = no primary. |
+| `ccd primary <name>` | Optional. Makes that account your primary: most chats go to it. `ccd primary login` = your usual Claude Code login. `ccd primary off` = no primary. |
 | `ccd update` | Gets the newest ccd right now. You rarely need it: ccd updates itself (see below). Your accounts stay. |
 | `ccd uninstall` | Removes ccd and the accounts you added. |
 | `CCD_AUTO=0 ccd` | Starts a chat that won't move by itself. |
