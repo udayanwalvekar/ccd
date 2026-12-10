@@ -9,7 +9,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = open(os.path.join(HERE, '..', 'usage', 'hooks', 'register.tsx')).read()
 API = 'https://api.anthropic.com/v1/messages'
-SCRIPT = re.search(r"const ACCOUNTS = String\.raw`\n(.*?)\n`\n", SOURCE, re.S).group(1).replace('${API}', API)
+RAW = re.search(r"const ACCOUNTS = String\.raw`\n(.*?)\n`\n", SOURCE, re.S).group(1)
+SCRIPT = RAW.replace('${API}', API)
 PYTHON = re.search(r"^const PYTHON = '(.*)'$", SOURCE, re.M).group(1).replace('\\\\', '\\')
 LATER = int(time.time()) + 3600
 
@@ -33,13 +34,19 @@ def limits(org, five, week):
 
 
 class AccountCheck(unittest.TestCase):
-    def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0):
+    def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0, helper=None,
+                  helper_name=None):
         """login: the Claude Code login's token (None = none in the Keychain; 'expired:<tok>' = past its expiry).
-        added: [(key, label, plan, token)]. answers: token -> headers. Returns the JSON the drawing gets."""
+        added: [(key, label, plan, token)]. answers: token -> headers. helper: key -> token held by a login helper
+        (the settings then name one). Returns the JSON the drawing gets."""
         home = tempfile.mkdtemp(prefix='ccd-usage-test-')
         os.makedirs(os.path.join(home, '.config', 'ccd'))
+        conf = {'accounts': [{'key': k, 'label': l, 'plan': p} for k, l, p, _ in added]}
+        if helper is not None:
+            conf['token_helper'] = helper_name or '/stand-in/ccd-token-test'
         with open(os.path.join(home, '.config', 'ccd', 'config.json'), 'w') as f:
-            json.dump({'accounts': [{'key': k, 'label': l, 'plan': p} for k, l, p, _ in added]}, f)
+            json.dump(conf, f)
+        self.helper_calls = []
         if claude_json is not None:
             with open(os.path.join(home, '.claude.json'), 'w') as f:
                 json.dump(claude_json, f)
@@ -51,7 +58,11 @@ class AccountCheck(unittest.TestCase):
                 'expiresAt': (time.time() + (-60 if expired else 3600)) * 1000}})
         answers = answers or {}
 
-        def security(cmd, **_):
+        def security(cmd, **kw):
+            if os.path.basename(cmd[0]) == 'ccd-token-test':  # the login helper: `get <key>`, the token on stdout
+                self.helper_calls.append((cmd[1:], kw.get('env')))
+                value = (helper or {}).get(cmd[2])
+                return subprocess.CompletedProcess(cmd, 0 if value else 1, (value or '') + '\n', '')
             service = cmd[cmd.index('-s') + 1]
             account = cmd[cmd.index('-a') + 1] if service == 'ccd' else None
             value = keychain.get((service, account))
@@ -113,6 +124,46 @@ class AccountCheck(unittest.TestCase):
         self.assertIsNone(got['main'])
         self.assertEqual(got['active'], 'b')
         self.assertEqual([r['label'] for r in got['rows']], ['A', 'B'])
+
+    def test_a_login_helper_is_asked_first_and_the_keychain_second(self):
+        got = self.run_check(added=[('w', 'Work', 200, None), ('o', 'Old', 100, 'tok-o'), ('g', 'Gone', 100, None)],
+                             helper={'w': 'sk-ant-oat01-' + 'w' * 30},
+                             answers={'sk-ant-oat01-' + 'w' * 30: limits('org-w', 0.1, 0.2),
+                                      'tok-o': limits('org-o', 0.3, 0.4)},
+                             env={'CLAUDE_CODE_OAUTH_TOKEN': 'tok-chat'})
+        self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)', 'Old ($100)'])
+        self.assertEqual(got['rows'][0]['five'], 0.1)
+        self.assertEqual(sorted(c for c, _ in self.helper_calls), [['get', 'g'], ['get', 'o'], ['get', 'w']])
+        for _, env in self.helper_calls:  # the helper is started with its own environment, without the chat's token
+            self.assertIsNotNone(env)
+            self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', env)
+
+    def test_a_login_helper_named_by_a_word_is_found_on_the_path_only_in_a_full_folder(self):
+        folder = tempfile.mkdtemp(prefix='ccd-usage-bin-')
+        path = os.path.join(folder, 'ccd-token-test')
+        with open(path, 'w') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(path, 0o755)
+        tok = 'sk-ant-oat01-' + 'w' * 30
+        got = self.run_check(added=[('w', 'Work', 200, None)], helper={'w': tok}, helper_name='test',
+                             answers={tok: limits('org-w', 0.1, 0.2)}, env={'PATH': folder})
+        self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)'])
+        self.assertEqual(self.helper_calls[0][0], ['get', 'w'])
+        here = os.getcwd()
+        os.chdir(folder)  # the same program reached only through an empty PATH entry (this folder): never used
+        try:
+            got = self.run_check(added=[('w', 'Work', 200, None)], helper={'w': tok}, helper_name='test',
+                                 answers={tok: limits('org-w', 0.1, 0.2)}, env={'PATH': '/no-such-folder:'})
+        finally:
+            os.chdir(here)
+        self.assertEqual(got['rows'], [])
+        self.assertEqual(self.helper_calls, [])
+
+    def test_the_script_is_one_template(self):
+        """Claude Code reads the script as a String.raw template: a backquote inside it would end it early, and ${...}
+        would be filled in. Only ${API} may be there."""
+        self.assertNotIn('`', RAW)
+        self.assertEqual(set(re.findall(r'\$\{[^}]*\}', RAW)), {'${API}'})
 
     def test_the_accounts_are_checked_at_once(self):
         added = [('k%d' % i, 'K%d' % i, None, 'tok-%d' % i) for i in range(5)]

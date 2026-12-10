@@ -1,1 +1,1 @@
-{"name": "usage", "version": "1.2.0", "description": "/usage: the 5-hour and weekly limits of every account ccd knows, as bars", "network": {"hosts": ["api.anthropic.com"]}, "types": "./types/index.d.ts"}
+{"name": "usage", "version": "1.3.0", "description": "/usage: the 5-hour and weekly limits of every account ccd knows, as bars", "network": {"hosts": ["api.anthropic.com"]}, "types": "./types/index.d.ts"}
