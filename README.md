@@ -29,6 +29,7 @@ It also gives you a bunch of customisations, listed below.
 | `ccd primary <name>` | Optional. Makes that account your primary: most chats go to it. `ccd primary login` = your usual Claude Code login. `ccd primary off` = no primary. |
 | `ccd update` | Gets the newest ccd right now. You rarely need it: ccd updates itself (see below). Your accounts stay. |
 | `ccd uninstall` | Removes ccd and the accounts you added. |
+| `ccd <word>` | Runs an add-on called `ccd-<word>`, if you have one (see [Add-ons](#add-ons)). |
 | `CCD_AUTO=0 ccd` | Starts a chat that won't move by itself. |
 
 ### Which account a chat goes to
@@ -65,6 +66,12 @@ Codex keeps each login in a folder of its own, so every account you add gets one
 ccd never reads a Codex token: it asks Codex itself (`codex app-server`) how much is left. A move reopens the same chat on the new account, and Codex sends the carry-on note by itself. The move works like ccd's, with one difference: Codex can't say whether something it started is still running, so cx waits until nothing has used the processor for 15 seconds before moving. It also checks again every 5 minutes if no account has room.
 
 Want Codex's own approvals back? Add `"codex_args": []` to `~/.config/ccd/config.json`. Your own `--sandbox`, `--ask-for-approval` or `--approve-for-me` also replaces the default for that chat.
+
+## Add-ons
+
+You can add your own commands to ccd without changing ccd. Put a program called `ccd-<word>` anywhere on your PATH and `ccd <word>` runs it, the same way git, kubectl and gh run theirs. ccd's own commands always come first. `ccd help` lists the add-ons you have.
+
+Your accounts' tokens can also live somewhere other than this Mac's Keychain, like a password manager or your own server. Put `"token_helper": "<name>"` in `~/.config/ccd/config.json` and ccd asks a program called `ccd-token-<name>` for them, the way git and Docker ask a credential helper. ccd runs it as `ccd-token-<name> get <account>` (it prints the token, or exits 1 if it has none), `store <account>` (the token comes in on stdin) and `erase <account>`. A token never goes on a command line. ccd asks the helper first and its own Keychain second. `ccd uninstall` leaves the helper's tokens alone.
 
 ## Setup
 

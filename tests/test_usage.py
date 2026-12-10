@@ -33,13 +33,18 @@ def limits(org, five, week):
 
 
 class AccountCheck(unittest.TestCase):
-    def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0):
+    def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0, helper=None):
         """login: the Claude Code login's token (None = none in the Keychain; 'expired:<tok>' = past its expiry).
-        added: [(key, label, plan, token)]. answers: token -> headers. Returns the JSON the drawing gets."""
+        added: [(key, label, plan, token)]. answers: token -> headers. helper: key -> token held by a login helper
+        (the settings then name one). Returns the JSON the drawing gets."""
         home = tempfile.mkdtemp(prefix='ccd-usage-test-')
         os.makedirs(os.path.join(home, '.config', 'ccd'))
+        conf = {'accounts': [{'key': k, 'label': l, 'plan': p} for k, l, p, _ in added]}
+        if helper is not None:
+            conf['token_helper'] = '/stand-in/ccd-token-test'
         with open(os.path.join(home, '.config', 'ccd', 'config.json'), 'w') as f:
-            json.dump({'accounts': [{'key': k, 'label': l, 'plan': p} for k, l, p, _ in added]}, f)
+            json.dump(conf, f)
+        self.helper_calls = []
         if claude_json is not None:
             with open(os.path.join(home, '.claude.json'), 'w') as f:
                 json.dump(claude_json, f)
@@ -51,7 +56,11 @@ class AccountCheck(unittest.TestCase):
                 'expiresAt': (time.time() + (-60 if expired else 3600)) * 1000}})
         answers = answers or {}
 
-        def security(cmd, **_):
+        def security(cmd, **kw):
+            if cmd[0] == '/stand-in/ccd-token-test':  # the login helper: `get <key>`, the token on stdout
+                self.helper_calls.append((cmd[1:], 'CLAUDE_CODE_OAUTH_TOKEN' in (kw.get('env') or {})))
+                value = (helper or {}).get(cmd[2])
+                return subprocess.CompletedProcess(cmd, 0 if value else 1, (value or '') + '\n', '')
             service = cmd[cmd.index('-s') + 1]
             account = cmd[cmd.index('-a') + 1] if service == 'ccd' else None
             value = keychain.get((service, account))
@@ -113,6 +122,17 @@ class AccountCheck(unittest.TestCase):
         self.assertIsNone(got['main'])
         self.assertEqual(got['active'], 'b')
         self.assertEqual([r['label'] for r in got['rows']], ['A', 'B'])
+
+    def test_a_login_helper_is_asked_first_and_the_keychain_second(self):
+        got = self.run_check(added=[('w', 'Work', 200, None), ('o', 'Old', 100, 'tok-o'), ('g', 'Gone', 100, None)],
+                             helper={'w': 'sk-ant-oat01-' + 'w' * 30},
+                             answers={'sk-ant-oat01-' + 'w' * 30: limits('org-w', 0.1, 0.2),
+                                      'tok-o': limits('org-o', 0.3, 0.4)},
+                             env={'CLAUDE_CODE_OAUTH_TOKEN': 'tok-chat'})
+        self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)', 'Old ($100)'])
+        self.assertEqual(got['rows'][0]['five'], 0.1)
+        self.assertEqual(sorted(c for c, _ in self.helper_calls), [['get', 'g'], ['get', 'o'], ['get', 'w']])
+        self.assertFalse(any(token for _, token in self.helper_calls))  # a chat's token never reaches the helper
 
     def test_the_accounts_are_checked_at_once(self):
         added = [('k%d' % i, 'K%d' % i, None, 'tok-%d' % i) for i in range(5)]

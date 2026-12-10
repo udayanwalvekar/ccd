@@ -14,9 +14,10 @@ const PING = JSON.stringify({
 
 // Reads every account's token, checks them all at once, then prints JSON (never the tokens). The accounts are
 // ccd's: Claude Code's own login (its Keychain item, read via /usr/bin/security, which that item already trusts, so
-// no prompt) and the ones added with `ccd add` (ccd's config.json, tokens in ccd's own Keychain items).
+// no prompt) and the ones added with `ccd add` (ccd's config.json, tokens from its login helper if the settings name
+// one, else ccd's own Keychain items).
 const ACCOUNTS = String.raw`
-import json, os, pwd, re, subprocess, time, urllib.request, urllib.error
+import json, os, pwd, re, shutil, subprocess, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 TIERS = {'max_20x': 200, 'max_5x': 100}  # the login's rateLimitTier -> plan, as ccd reads it
 out = {'active': None, 'main': None, 'rows': [], 'checked': time.strftime('%I:%M %p').lstrip('0').lower()}
@@ -72,20 +73,40 @@ try:
 except Exception:
     pass  # no readable Keychain login; the session's own login is used instead
 
-# ccd's list (ccd add / ccd remove): its names, its tokens (Keychain service "ccd", made by /usr/bin/security, so
-# reading them back through it never prompts).
+# ccd's list (ccd add / ccd remove): its names, its tokens: from the login helper the settings name ("token_helper",
+# as ccd runs it: `<helper> get <key>`, token on stdout), else ccd's Keychain items (service "ccd", made by
+# /usr/bin/security, so reading them back through it never prompts).
 home = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'ccd')
-try: ccd = json.load(open(os.path.join(home, 'config.json'))).get('accounts') or []
-except Exception: ccd = []
+try: conf = json.load(open(os.path.join(home, 'config.json')))
+except Exception: conf = {}
+if not isinstance(conf, dict): conf = {}
+ccd = conf.get('accounts') or []
+helper = conf.get('token_helper').strip() if isinstance(conf.get('token_helper'), str) else ''
+if helper and not os.path.isabs(helper):
+    helper = (shutil.which('ccd-token-' + helper) or '') if re.fullmatch(r'[a-z][a-z0-9-]*', helper) else ''
+def from_helper(key):
+    if not helper: return ''
+    env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
+    env['CCD_HOME'] = home
+    try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=20, env=env)
+    except Exception: return ''
+    t = r.stdout.strip()
+    return t if r.returncode == 0 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', t) else ''
+def token_of(key): return from_helper(key) or security('-s', 'ccd', '-a', key)
 token, pick = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), os.environ.get('CCD_ACCOUNT')
-rows, seen = [], set()
+rows, seen, listed = [], set(), []
 for a in ccd:
     key = a.get('key') if isinstance(a, dict) else None
     if not isinstance(key, str) or not key or key in seen: continue
     seen.add(key)
     label = str(a.get('label') or key)
     if a.get('plan') and not re.search(r'\$\d', label): label += ' ($%s)' % a['plan']
-    t = security('-s', 'ccd', '-a', key)
+    listed.append((key, label))
+if helper and listed:  # a helper may ask a server: every account at once
+    with ThreadPoolExecutor(len(listed)) as pool: tokens = list(pool.map(lambda kl: token_of(kl[0]), listed))
+else:
+    tokens = [token_of(key) for key, _ in listed]
+for (key, label), t in zip(listed, tokens):
     if not t: continue
     if pick:  # started by ccd, which says which account it picked
         if pick == key: out['active'] = key
