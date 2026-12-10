@@ -59,6 +59,7 @@ carry a chat over to another of your accounts by itself when the one it is on ru
   ccd accounts    every account with its 5-hour and weekly limits
   /usage          the same, inside Claude Code ("usage_screen": false in the settings = its own /usage back)
   ccd remove X    forget an account
+  ccd primary X   put more of your chats on account X than on the others (ccd primary off: none)
   ccd 200 / 100   only accounts on that plan ($ a month)
   ccd update      get the newest ccd now (it also updates itself once a day; your accounts stay)
   cx              the same for Codex: cx, cxm, cxr, cx add, cx accounts (cx help)
@@ -113,7 +114,7 @@ import math, time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.5.4'
+VERSION = '1.6.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -465,10 +466,14 @@ def room(a):
 # times inside 12 (NEAR). No account ever takes every chat, so two accounts in their last day both get chats. The
 # 5-hour limit is no part of the weight; it only keeps a chat off an account that is full right now. Each account
 # counts as a size in tokens (an estimate, only to weigh plans against each other): $200 = 100,000, $100 = 50,000.
+# A primary account (`ccd primary`, 10 Dec 2026) gets ten times its part, on top of its own steps: heavier than any
+# step near a reset, so it takes most chats, yet another account in its last hours with more left per hour still
+# gets its share. A primary that is full is passed over like any other.
 SIZE = {100: 50_000}
 START_FLOOR = 2_000  # a new chat: an account with less than this left is passed over, unless every account is that low
 MOVE_FLOOR = 5_000   # a chat carried over from another account re-reads itself there: it needs a little more
 NEAR = ((12, 8), (24, 4), (48, 2))  # hours to the weekly reset -> times the account's part of the chats
+PRIMARY = 10  # times the part of the account set with `ccd primary`
 WEEK_HOURS = 168.0
 
 
@@ -484,22 +489,41 @@ def hours_left(a, now=None):
     return max((reset - (now or time.time())) / 3600, 1.0) if reset else WEEK_HOURS
 
 
-def share(a, now=None):
+def share(a, now=None, first=False):
     """How much of the new chats an account gets, against the others: the tokens of its week it must lose each hour
-    to be empty at its weekly reset, stepped up near the reset (NEAR). The 5-hour limit plays no part here
-    (8 Dec 2026): it only decides, in tokens_left(), whether the account can take a chat right now."""
+    to be empty at its weekly reset, stepped up near the reset (NEAR), times PRIMARY for the primary account
+    (`first`). The 5-hour limit plays no part here (8 Dec 2026): it only decides, in tokens_left(), whether the
+    account can take a chat right now."""
     week = 0 if a.get('unchecked') else SIZE.get(a.get('plan'), 100_000) * (1 - a['week'])
     hours = hours_left(a, now)
-    return week / hours * next((times for within, times in NEAR if hours <= within), 1)
+    return week / hours * next((times for within, times in NEAR if hours <= within), 1) * (PRIMARY if first else 1)
+
+
+def primary():
+    """The key of the account set with `ccd primary` ('main' = the usual Claude Code login), or None."""
+    p = settings().get('primary')
+    return p if isinstance(p, str) and p else None
+
+
+def one_account(a, b):
+    """The same real account listed twice: the keychain login is often one of the added tokens too (same
+    organisation, the same figures and the same weekly reset). Two people in one team have one organisation but each
+    their own week, so their resets differ."""
+    return same_account(a, b) and abs((a.get('week_reset') or 0) - (b.get('week_reset') or 0)) < 60
+
+
+def is_primary(a, accts, first):
+    """Is this the primary account, listed under its own key or as its twin under another (see one_account; a list
+    row names the twins it stands for in 'also')?"""
+    return bool(first) and (a['key'] == first or first in a.get('also', ())
+                            or any(b['key'] == first and one_account(a, b) for b in accts))
 
 
 def once(accts):
-    """Each real account one time. The keychain login is often one of the added tokens too (same organisation, the
-    same figures and the same weekly reset); listed twice, that account would get twice the chats. Two people in one
-    team have one organisation but each their own week, so their resets differ."""
+    """Each real account one time; listed twice, that account would get twice the chats."""
     out = []
     for a in accts:
-        if not any(same_account(a, r) and abs((a.get('week_reset') or 0) - (r.get('week_reset') or 0)) < 60 for r in out):
+        if not any(one_account(a, r) for r in out):
             out.append(a)
     return out
 
@@ -513,9 +537,11 @@ def best(ok, floor=START_FLOOR, chance=random):
     enough = once([a for a in ok if tokens_left(a) >= floor])
     if enough:
         now = time.time()  # one clock for all of them: equal accounts tie exactly, and the first listed is marked
+        first = primary()
+        parts = [share(a, now, is_primary(a, ok, first)) for a in enough]
         if chance is None:
-            return max(enough, key=lambda a: share(a, now))
-        return chance.choices(enough, [share(a, now) for a in enough])[0]
+            return enough[parts.index(max(parts))]
+        return chance.choices(enough, parts)[0]
     if floor > START_FLOOR:
         return None
     checked = [a for a in ok if not a.get('unchecked')]
@@ -582,7 +608,9 @@ def rows(accts):
                      and abs(r['five'] - a['five']) < 0.02 and abs(r['week'] - a['week']) < 0.02), None)
         if twin is None:
             out.append(dict(a))
-        elif twin['key'] == 'main':
+            continue
+        twin['also'] = twin.get('also', ()) + (a['key'],)  # (so the row still counts as the primary under either key)
+        if twin['key'] == 'main':
             twin['label'] = a['label']  # keep the fuller keychain login, name the row by its owner
     return out
 
@@ -630,6 +658,7 @@ def marked(rws, who='ccd', only=None):
 def frame(rws, at, cols, lines, who='ccd', only=None):
     """The whole screen as lines of (text, style) pieces: a card per account, or one line each if short."""
     pick = marked(rws, who, only)
+    first = primary() if who == 'ccd' else None
     teal, dim, bold = colour(STOPS[0]), '2', '1'
     tall = lines >= 4 * len(rws) + 5
     width = max(10, min(28, cols - 46))
@@ -638,6 +667,7 @@ def frame(rws, at, cols, lines, who='ccd', only=None):
         on, off = i == at, r['blocked']
         head = [('  ❯ ' if on else '    ', teal + ';1'), ('%d  ' % (i + 1), dim if off else teal if on else ''),
                 (r['label'], dim if off else bold if on else '')]
+        head += [('   primary', dim)] if is_primary(r, rws, first) else []
         note = [('   at its limit', dim)] if off else [('   not checked', dim)] if r.get('unchecked') else \
             [("   ccd's pick" if who == 'ccd' else '   most room', teal)] if r is pick else []
         if r.get('remembered'):
@@ -1860,6 +1890,7 @@ def usage_lines(accts, cols, me='ccd'):
     rws = rows(accts)
     pick = marked(rws, 'ccd' if me == 'ccd' else 'cx')
     tag = "   ccd's pick" if me == 'ccd' else '   most room'
+    first = primary() if me == 'ccd' else None
     for i, r in enumerate(rws):
         note = [('   at its limit', dim)] if r['blocked'] else [(tag, teal)] if r is pick and len(rws) > 1 else []
         if r.get('remembered'):
@@ -1867,7 +1898,8 @@ def usage_lines(accts, cols, me='ccd'):
         if r.get('unchecked'):
             out += [[('    ', ''), (r['label'], '1')], [('       not checked: it signs in again as a chat starts on it', dim)], []]
             continue
-        out.append([('    ', ''), (r['label'], '1')] + note)
+        mine = [('   primary', dim)] if is_primary(r, rws, first) else []
+        out.append([('    ', ''), (r['label'], '1')] + mine + note)
         for name, used, reset in limits_of(r):
             out.append([('       %s  ' % name, dim)] + bar(used, width)
                        + [(' %3d%%' % round(used * 100), colour(heat(max(used, 0.01))) + ';1'),
@@ -1913,8 +1945,46 @@ def cmd_remove(args):
     forget(key)
     d = settings()
     d['accounts'] = [a for a in d.get('accounts') or [] if not (isinstance(a, dict) and a.get('key') == key)]
+    if d.get('primary') == key:
+        del d['primary']
     save_settings(d)
     print('ccd: removed %s' % named(label, plan))
+    return 0
+
+
+LOGIN_WORDS = ('main', 'login', 'your claude code login')
+
+
+def cmd_primary(args):
+    """`ccd primary <name>`: put more of the chats on that account than on the others (PRIMARY). `login` = the usual
+    Claude Code login. `ccd primary off`: no primary. `ccd primary`: say which it is."""
+    name = ' '.join(args).strip()
+    mine = added()
+    called = lambda key: 'your Claude Code login' if key == 'main' else next(
+        (named(l, p) for k, l, p in mine if k == key), key)
+    choices = ', '.join([named(l, p) for _, l, p in mine] + ['login (your usual Claude Code login)'])
+    d = settings()
+    if not name:
+        first = primary()
+        print('ccd: your primary account is %s. ccd primary off = no primary' % called(first) if first else
+              'ccd: no primary account. Set one with ccd primary <name>. Yours: %s' % choices)
+        return 0
+    if name.lower() in ('off', 'none'):
+        d.pop('primary', None)
+        save_settings(d)
+        print('ccd: no primary account now: your chats are spread over your accounts as before')
+        return 0
+    if name.lower() in LOGIN_WORDS or name.lower().startswith(LOGIN_WORDS[-1]):
+        key = 'main'
+    else:
+        hit = [k for k, l, p in mine if k == name or name.lower() in (l.lower(), named(l, p).lower())]
+        if not hit:  # never a near match
+            sys.exit('ccd: no account called "%s". Yours: %s' % (name, choices))
+        key = hit[0]
+    d['primary'] = key
+    save_settings(d)
+    print('ccd: %s is your primary account: most new chats go to it. When it is full, they go to your others.'
+          % called(key))
     return 0
 
 
@@ -3377,7 +3447,7 @@ def cmd_cx_help(args):
 
 
 COMMANDS = {'add': cmd_add, 'accounts': cmd_accounts, 'usage': cmd_accounts, 'remove': cmd_remove,
-            'setup': cmd_setup, 'uninstall': cmd_uninstall, 'help': cmd_help, '--help': cmd_help, '-h': cmd_help,
+            'primary': cmd_primary, 'setup': cmd_setup, 'uninstall': cmd_uninstall, 'help': cmd_help, '--help': cmd_help, '-h': cmd_help,
             'version': cmd_version, '--version': cmd_version, 'update': cmd_update}
 CX_COMMANDS = {'add': cmd_cx_add, 'accounts': cmd_cx_accounts, 'usage': cmd_cx_accounts, 'remove': cmd_cx_remove,
                'help': cmd_cx_help, '--help': cmd_cx_help, '-h': cmd_cx_help, 'version': cmd_version,

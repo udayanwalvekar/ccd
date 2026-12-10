@@ -1,6 +1,7 @@
 """Which account a chat goes to (8 Dec 2026): chats are split, more to an account that resets sooner or has more left;
 nearer its reset an account's part is stepped up (48, 24, 12 hours); no account takes every chat."""
 import collections, os, random, sys, time, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_ccd import ccd
 
@@ -179,6 +180,81 @@ class Pick(unittest.TestCase):
         self.assertIsNone(ccd.best([login], ccd.MOVE_FLOOR))
         self.assertEqual(ccd.best([login])['key'], 'main')  # a new chat, nothing else: it may start there
         self.assertEqual(ccd.best([login, acct('low', week=.999, resets_in=9)])['key'], 'low')
+
+
+class Primary(unittest.TestCase):
+    """`ccd primary <name>` (10 Dec 2026): that account gets ten times its part of the chats, on top of its steps."""
+    def setUp(self):
+        self.first = mock.patch.object(ccd, 'primary', return_value=None)
+        self.set = self.first.start()
+        self.addCleanup(self.first.stop)
+
+    def test_none_set_changes_nothing(self):
+        a, b = acct('a', week=.5, resets_in=100), acct('b', week=.2, resets_in=60)
+        now = time.time()
+        self.assertEqual(ccd.share(a, now), ccd.share(a, now, first=False))
+        got = spread([a, b])
+        self.assertAlmostEqual(got['a'], ccd.share(a) / (ccd.share(a) + ccd.share(b)), delta=0.03)
+
+    def test_the_primary_gets_ten_times_its_part(self):
+        self.set.return_value = 'b'
+        got = spread([acct('a', week=.3, resets_in=90), acct('b', week=.3, resets_in=90)])
+        self.assertAlmostEqual(got['b'], 10 / 11, delta=0.02)  # the same figures: 10 to 1
+        self.assertEqual(ccd.marked([acct('a', week=.3, resets_in=90), acct('b', week=.3, resets_in=90)])['key'], 'b')
+
+    def test_mid_week_his_own_account_takes_most_chats(self):
+        accts = [acct('team', 100, week=.5, resets_in=138), acct('ultra', week=.4, resets_in=80),
+                 acct('kumar', week=.14, resets_in=144), acct('anshul', week=.2, resets_in=96)]
+        before = spread(accts)['ultra']
+        self.set.return_value = 'ultra'
+        after = spread(accts)['ultra']
+        self.assertLess(before, 0.4)
+        self.assertGreater(after, 0.75)
+
+    def test_an_account_in_its_last_hours_with_more_left_per_hour_still_gets_its_share(self):
+        self.set.return_value = 'ultra'
+        got = spread([acct('ultra', week=.4, resets_in=80), acct('friend', week=.8, resets_in=10)])
+        self.assertGreater(got['friend'], 0.5)  # 2,000 an hour x8 against 750 an hour x10
+
+    def test_a_full_primary_is_passed_over(self):
+        self.set.return_value = 'ultra'
+        accts = [acct('ultra', week=.99, resets_in=80), acct('other', week=.5, resets_in=100)]
+        self.assertEqual(spread(accts), {'other': 1.0})
+        self.assertEqual(ccd.best(accts, ccd.MOVE_FLOOR, random.Random(1))['key'], 'other')
+
+    def test_a_moved_chat_leans_to_the_primary_too(self):
+        self.set.return_value = 'b'
+        got = spread([acct('a', week=.3, resets_in=90), acct('b', week=.3, resets_in=90)], ccd.MOVE_FLOOR)
+        self.assertAlmostEqual(got['b'], 10 / 11, delta=0.02)
+
+    def test_the_login_twin_of_the_primary_keeps_its_part(self):
+        # the keychain login is the same account as the added one set as primary: listed once, still the primary
+        login = acct('main', week=.3, resets_in=90, org='o1')
+        added = acct('mine', week=.3, resets_in=90, org='o1')
+        other = acct('other', week=.3, resets_in=90, org='o2')
+        self.set.return_value = 'mine'
+        got = spread([login, added, other])
+        self.assertAlmostEqual(got.get('main', 0) + got.get('mine', 0), 10 / 11, delta=0.02)
+        self.set.return_value = 'main'
+        got = spread([login, added, other])
+        self.assertAlmostEqual(got.get('main', 0) + got.get('mine', 0), 10 / 11, delta=0.02)
+
+    def test_the_lists_say_primary_on_its_row_only(self):
+        login = acct('main', week=.3, resets_in=90, org='o1', label='Your Claude Code login ($200)')
+        accts = [login, acct('mine', week=.3, resets_in=90, org='o1', label='Mine ($200)'),
+                 acct('other', week=.3, resets_in=90, org='o2', label='Other ($200)')]
+        self.set.return_value = 'mine'
+        rws = ccd.rows(accts)
+        self.assertEqual([r['label'] for r in rws], ['Mine ($200)', 'Other ($200)'])  # the login shown once
+        text = lambda lines: [''.join(p for p, _ in l) for l in lines]
+        ccdm = text(ccd.frame(rws, 0, 100, 30))
+        self.assertEqual([l for l in ccdm if 'primary' in l], [l for l in ccdm if 'Mine ($200)' in l])
+        listed = text(ccd.usage_lines(accts, 100))
+        self.assertEqual(len([l for l in listed if 'primary' in l]), 1)
+        self.assertIn('Mine ($200)   primary', '\n'.join(listed))
+        self.assertNotIn('primary', '\n'.join(text(ccd.frame(rws, 0, 100, 30, 'cx'))))  # Codex lists: no primary
+        self.set.return_value = None
+        self.assertNotIn('primary', '\n'.join(text(ccd.frame(rws, 0, 100, 30))))
 
 
 if __name__ == '__main__':
