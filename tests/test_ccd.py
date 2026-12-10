@@ -1814,6 +1814,18 @@ class UsageLabels(unittest.TestCase):
             ccd.name_account(env, {'key': 'main', 'label': 'Your Claude Code login ($100)'})
         self.assertTrue(env['OTEL_RESOURCE_ATTRIBUTES'].endswith('ccd.account_org=o-main'))
 
+    def test_an_empty_organisation_is_left_out(self):
+        env = {}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            ccd.name_account(env, {'key': 'x', 'label': 'X'})
+        self.assertEqual(env['OTEL_RESOURCE_ATTRIBUTES'], 'ccd.account=X')
+
+    def test_a_chat_on_an_inherited_token_keeps_its_name_when_nothing_has_room(self):
+        inherited = {'CLAUDE_CODE_OAUTH_TOKEN': 'tok-x', 'OTEL_RESOURCE_ATTRIBUTES': 'ccd.account=X'}
+        with mock.patch.object(ccd, 'usage_on', return_value=True), mock.patch.dict(os.environ, inherited):
+            call, _, _ = run(['-p', 'hi'], [acct('full', 200, five=1.0, week=1.0, blocked=True)])
+        self.assertEqual(call.args[2]['OTEL_RESOURCE_ATTRIBUTES'], 'ccd.account=X')
+
     def test_usage_on_reads_the_settings_switch(self):
         import tempfile
         d = tempfile.mkdtemp()

@@ -1326,8 +1326,8 @@ def name_account(env, acct):
     keep = [p for p in (env.get('OTEL_RESOURCE_ATTRIBUTES') or '').split(',') if p.strip() and not p.strip().startswith('ccd.')]
     if acct and usage_on():
         org = acct.get('org') or (login_org() if acct.get('key') == 'main' else None) or ''
-        keep += ['ccd.account=' + urllib.parse.quote(acct.get('label') or acct.get('key') or '', safe=''),
-                 'ccd.account_org=' + urllib.parse.quote(org, safe='')]
+        keep += ['ccd.account=' + urllib.parse.quote(acct.get('label') or acct.get('key') or '', safe='')]
+        keep += ['ccd.account_org=' + urllib.parse.quote(org, safe='')] if org else []
     if keep:
         env['OTEL_RESOURCE_ATTRIBUTES'] = ','.join(keep)
     else:
@@ -3561,7 +3561,8 @@ def main():
     if not ok and want:
         sys.exit('ccd: no $%d account has room right now (checked: %s)' % (want, ', '.join(a['label'] for a in accts)))
     if not ok:
-        name_account(env, None)
+        if 'CLAUDE_CODE_OAUTH_TOKEN' not in env:  # an inherited token keeps the name that came with it
+            name_account(env, None)
         if any('five' in a for a in accts):
             print('ccd: every account is at its limit; starting with your usual login', file=sys.stderr)
         elif accts:  # (with no account at all there is nothing to say: claude asks them to sign in)
