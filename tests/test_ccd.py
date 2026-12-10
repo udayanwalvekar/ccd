@@ -1,7 +1,7 @@
 """Tests for ccd: the plan filter (`ccd 200`), choosing by hand (`ccdm`), carrying a chat over to another account
 (`ccdr`), the automatic move, and adding/removing accounts. No network, no real tokens, never starts claude.
 Run: python3 -I tests/test_ccd.py"""
-import io, json, os, random, re, signal, sys, tempfile, time, unittest
+import io, json, os, random, re, shutil, signal, sys, tempfile, time, unittest
 from contextlib import redirect_stderr
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -1457,6 +1457,13 @@ class Behind(unittest.TestCase):
         _, starts, _, _ = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team'}, None])
         self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', starts[1][1])
 
+    def test_a_moved_chat_names_its_new_account_in_claude_codes_report(self):
+        to = {'key': 'ultra', 'label': "Udayan's Ultra ($200)", 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3, 'org': 'org-u'}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            _, starts, _, _ = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team'}, None])
+        self.assertEqual(starts[1][1]['OTEL_RESOURCE_ATTRIBUTES'],
+                         'ccd.account=Udayan%27s%20Ultra%20%28%24200%29,ccd.account_org=org-u')
+
     def test_a_chat_can_move_more_than_once(self):
         a = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}
         b = {'key': 'alex', 'label': 'alex', 'token': 'tok-alex', 'five': 0.2, 'week': 0.3}
@@ -1780,6 +1787,51 @@ class UsageScreen(unittest.TestCase):
         self.assertEqual(fake.changed(), [('uninstall', 'usage@ccd'), ('marketplace', 'remove', 'ccd')])
         self.assertEqual(fake.plugins, {'other@x': '2'})
         self.assertEqual(fake.markets, {'x': '/x'})
+
+
+class UsageLabels(unittest.TestCase):
+    """CCD usage (10 Dec 2026): ccd names the account in Claude Code's own report, only when that report is on."""
+    def test_names_the_account_and_keeps_other_entries(self):
+        env = {'OTEL_RESOURCE_ATTRIBUTES': 'team=growth,ccd.account=Old,ccd.account_org=o-old'}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            ccd.name_account(env, {'key': 'kumar', 'label': "Kumar's account ($200)", 'org': 'o-k'})
+        self.assertEqual(env['OTEL_RESOURCE_ATTRIBUTES'],
+                         'team=growth,ccd.account=Kumar%27s%20account%20%28%24200%29,ccd.account_org=o-k')
+
+    def test_with_the_report_off_nothing_is_added_and_old_names_go(self):
+        env = {'OTEL_RESOURCE_ATTRIBUTES': 'ccd.account=Old,ccd.account_org=o-old'}
+        with mock.patch.object(ccd, 'usage_on', return_value=False):
+            ccd.name_account(env, {'key': 'kumar', 'label': 'K', 'org': 'o-k'})
+        self.assertNotIn('OTEL_RESOURCE_ATTRIBUTES', env)
+        env = {'OTEL_RESOURCE_ATTRIBUTES': 'ccd.account=Old', 'X': '1'}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            ccd.name_account(env, None)  # the usual login, nothing picked
+        self.assertNotIn('OTEL_RESOURCE_ATTRIBUTES', env)
+
+    def test_the_usual_login_takes_its_organisation_from_claude_codes_settings(self):
+        env = {}
+        with mock.patch.object(ccd, 'usage_on', return_value=True), mock.patch.object(ccd, 'login_org', return_value='o-main'):
+            ccd.name_account(env, {'key': 'main', 'label': 'Your Claude Code login ($100)'})
+        self.assertTrue(env['OTEL_RESOURCE_ATTRIBUTES'].endswith('ccd.account_org=o-main'))
+
+    def test_usage_on_reads_the_settings_switch(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': d}):
+            os.environ.pop('CLAUDE_CODE_ENABLE_TELEMETRY', None)
+            self.assertFalse(ccd.usage_on())
+            with open(os.path.join(d, 'settings.json'), 'w') as f:
+                json.dump({'env': {'CLAUDE_CODE_ENABLE_TELEMETRY': '1'}}, f)
+            self.assertTrue(ccd.usage_on())
+            with open(os.path.join(d, 'settings.json'), 'w') as f:
+                f.write('{oops')
+            self.assertFalse(ccd.usage_on())
+        shutil.rmtree(d)
+
+    def test_a_started_chat_carries_its_accounts_name(self):
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            call, code, _ = run(['-p', 'hi'], [acct('b200', 200, five=0.10, week=0.30)])
+        self.assertIn('ccd.account=', call.args[2]['OTEL_RESOURCE_ATTRIBUTES'])
 
 
 if __name__ == '__main__':
