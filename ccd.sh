@@ -71,7 +71,9 @@ limits from the response headers.
 Every chat ccd starts in a terminal is watched: ccd stays behind it, and when the chat stops at a usage limit (or
 because Claude Code was switched off for its account) while another account has room, ccd closes it and reopens the
 same chat there, in the same window. `CCD_AUTO=0` switches that off, and a chat started with words of its own for
-claude (`ccd --model x`) is never watched: claude is then started the plain way, with nothing behind it.
+claude (`ccd --model x`) is never watched: claude is then started the plain way, with nothing behind it. Words that
+only choose the chat and give it a first message (`ccd --resume <id> "carry on"`, `ccd -c`) keep it watched: a move
+reopens the chat by its id, so they lose nothing.
 
 Chats start with permission prompts off (claude --permission-mode bypassPermissions), so a carried-over chat never
 sits waiting on a question nobody is there to answer. Words of your own that choose how claude asks (--permission-mode,
@@ -111,7 +113,7 @@ import math, time, tty
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.5.3'
+VERSION = '1.5.4'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -167,6 +169,7 @@ def added():
 CLAUDE = find_claude()
 SKIP_PROMPTS = ['--permission-mode', 'bypassPermissions']
 CLAUDE_MODES = ('--permission-mode', '--dangerously-skip-permissions')
+CHAT_WORDS = ('--resume', '-r', '--continue', '-c', '--fork-session')  # they only choose which chat claude opens
 
 
 def claude_flags(d):
@@ -193,6 +196,20 @@ def flags_for(args):
         elif w.partition('=')[0] not in ('--permission-mode', '--dangerously-skip-permissions'):
             out.append(w)
     return out
+
+
+def lost_in_a_move(args):
+    """True when his words for claude do more than choose the chat and give it a first message. A move reopens the
+    chat by its id with ccd's own words, so anything else (a model, a settings file, tools) would be lost there."""
+    resume_value = False
+    for w in args:
+        if resume_value and not w.startswith('-'):  # the id or search words after --resume
+            resume_value = False
+            continue
+        resume_value = w in ('--resume', '-r')
+        if w.startswith('-') and w not in CHAT_WORDS and not w.startswith('--resume='):
+            return True
+    return False
 
 
 SKIP = tuple(w for w in settings().get('skip_folders') or [] if isinstance(w, str) and w)
@@ -3400,7 +3417,7 @@ def main():
     if carry:
         given = args.pop(0) if args and not args[0].startswith('-') else None  # `ccdr <chat id>` skips the list
         want = want or plan()  # `ccdr <id> 200` as well as `ccdr 200 <id>`
-    own_words = bool(args)  # anything left is his own for claude (a model, a settings file, a first message…)
+    own_words = lost_in_a_move(args)  # his words for claude that a move would lose (a model, a settings file…)
     if carry:
         chat = carry_chat(given)
     # A script that retries a call after it stopped at a limit names the accounts it already tried (CCD_SKIP=key,key):
@@ -3501,9 +3518,9 @@ def main():
                                                                 ' + the carry-on note' if NUDGE in args else ''),
                   file=sys.stderr)
         return
-    # Stay behind the chat, to carry it over if it stops at a limit. Not for a chat started with its own words
-    # for claude (a bot or script that starts claude with its own tools and safety settings): reopening only knows
-    # the chat, not those words, so such a chat is started the plain way and left alone.
+    # Stay behind the chat, to carry it over if it stops at a limit. Not for a chat started with words a move would
+    # lose (a bot or script that starts claude with its own tools and safety settings): reopening only knows the
+    # chat, not those words, so such a chat is started the plain way and left alone.
     if auto_on() and not own_words:
         sys.exit(supervise(args, env, env.get('CCD_ACCOUNT', 'main'), want))
     os.execve(CLAUDE, [CLAUDE] + flags_for(args) + args, env)

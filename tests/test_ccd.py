@@ -1434,6 +1434,15 @@ class Behind(unittest.TestCase):
         self.assertGreater(int(env['CLAUDE_CODE_RESUME_THRESHOLD_MINUTES']), 10 ** 6)  # nobody is there to answer a question
         self.assertIn('Ultra', err)
 
+    def test_a_chat_resumed_with_a_first_message_is_reopened_by_its_id_without_that_message(self):
+        to = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}
+        args = ['--resume', 'chat-1', 'Ghostty was restarted. Carry on.']
+        _, starts, _, _ = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team'}, None], args=args)
+        self.assertEqual(starts[0][0], [ccd.CLAUDE, '--dangerously-skip-permissions'] + args)
+        words = starts[1][0]
+        self.assertEqual((words[:4], len(words)), ([ccd.CLAUDE, '--dangerously-skip-permissions', '--resume', 'chat-1'], 5))
+        self.assertTrue(words[4].endswith(ccd.NUDGE))
+
     def test_a_move_off_a_switched_off_account_says_that_not_limit(self):
         to = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}
         _, starts, _, err = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team', 'why': 'off'},
@@ -1543,6 +1552,37 @@ class WhichWay(unittest.TestCase):
         stay, ex, _ = self.start(auto=True, argv=words)
         stay.assert_not_called()
         self.assertEqual(ex.call_args.args[1], [ccd.CLAUDE, '--dangerously-skip-permissions'] + words)
+
+    def test_a_chat_reopened_by_its_id_with_a_first_message_is_watched(self):
+        # a move reopens the chat by its id, so words that only choose the chat lose nothing
+        words = ['--resume', 'chat-1', 'Ghostty was restarted. Carry on.']
+        stay, ex, code = self.start(auto=True, argv=words)
+        ex.assert_not_called()
+        self.assertEqual((stay.call_args.args[0], code), (words, 7))
+
+    def test_words_that_only_choose_the_chat_keep_it_watched(self):
+        for words in (['-c'], ['--continue', 'carry on'], ['-r'], ['--resume'], ['--resume=chat-1'],
+                      ['-r', 'chat-1', '--fork-session'], ['fix the tests']):
+            with self.subTest(words=words):
+                stay, ex, _ = self.start(auto=True, argv=words)
+                ex.assert_not_called()
+                self.assertEqual(stay.call_args.args[0], words)
+
+    def test_a_resumed_chat_with_words_a_move_would_lose_is_started_the_old_way(self):
+        for words in (['--resume', 'chat-1', '--model', 'opus'], ['-c', '-n', 'chat-bot'], ['--resume', '--settings', 'y.json'],
+                      ['--', '-c'], ['-rc']):
+            with self.subTest(words=words):
+                stay, ex, _ = self.start(auto=True, argv=words)
+                stay.assert_not_called()
+                self.assertEqual(ex.call_args.args[1][-len(words):], words)
+
+    def test_a_carried_chat_with_his_first_message_is_watched(self):
+        with mock.patch.object(ccd, 'find_chat', return_value=a_chat(limited=True)), \
+             mock.patch.object(ccd, 'open_chats', return_value={}), mock.patch.object(ccd.os, 'chdir'), \
+             mock.patch.object(ccd.os.path, 'isdir', return_value=True):
+            stay, ex, _ = self.start(auto=True, argv=['--carry', 'chat-1', 'just summarise where we are'])
+        ex.assert_not_called()
+        self.assertEqual(stay.call_args.args[0], ['--resume', 'chat-1', 'just summarise where we are'])
 
     def test_own_permission_words_replace_ccds_own(self):
         words = ['-p', 'review', '--permission-mode', 'plan', '--tools', 'Read']
