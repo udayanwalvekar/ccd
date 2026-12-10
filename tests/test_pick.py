@@ -239,6 +239,19 @@ class Primary(unittest.TestCase):
         got = spread([login, added, other])
         self.assertAlmostEqual(got.get('main', 0) + got.get('mine', 0), 10 / 11, delta=0.02)
 
+    def test_an_expired_login_set_as_primary_hands_it_to_its_twin(self):
+        # `ccd primary login`, and the login has expired: settle() drops it for the added account of its
+        # organisation, which keeps the x10 (and the "primary" tag)
+        login = dict(key='main', label='L', plan=200, five=0.0, week=0.0, blocked=False, unchecked=True)
+        work, other = acct('work', week=.3, resets_in=90, org='o1'), acct('other', week=.3, resets_in=90, org='o2')
+        self.set.return_value = 'main'
+        with mock.patch.object(ccd, 'login_org', return_value='o1'):
+            ok = ccd.settle([login, work, other])
+        self.assertEqual([a['key'] for a in ok], ['work', 'other'])
+        self.assertAlmostEqual(spread(ok)['work'], 10 / 11, delta=0.02)
+        self.assertIn('primary', ''.join(p for l in ccd.frame(ccd.rows(ok), 0, 100, 30) for p, _ in l
+                                         if 'work' in ''.join(q for q, _ in l)))
+
     def test_the_lists_say_primary_on_its_row_only(self):
         login = acct('main', week=.3, resets_in=90, org='o1', label='Your Claude Code login ($200)')
         accts = [login, acct('mine', week=.3, resets_in=90, org='o1', label='Mine ($200)'),

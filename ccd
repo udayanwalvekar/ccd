@@ -383,8 +383,10 @@ def settle(accts):
     and a chat moved off that account must not be moved onto it under its other name."""
     me = next((a for a in accts if a.get('unchecked')), None)
     org = me and login_org()
-    if org and any(a is not me and a.get('org') == org and ('five' in a and not a.get('unchecked') or a.get('off'))
-                   for a in accts):
+    twin = org and next((a for a in accts if a is not me and a.get('org') == org
+                         and ('five' in a and not a.get('unchecked') or a.get('off'))), None)
+    if twin:
+        twin['also'] = twin.get('also', ()) + ('main',)  # (a primary set as `login` stays with it: is_primary)
         return [a for a in accts if a is not me]
     return accts
 
@@ -561,7 +563,7 @@ def rows(accts):
         if twin is None:
             out.append(dict(a))
             continue
-        twin['also'] = twin.get('also', ()) + (a['key'],)  # (so the row still counts as the primary under either key)
+        twin['also'] = twin.get('also', ()) + (a['key'],) + a.get('also', ())  # (still the primary under either key)
         if twin['key'] == 'main':
             twin['label'] = a['label']  # keep the fuller keychain login, name the row by its owner
     return out
@@ -1915,24 +1917,34 @@ def cmd_primary(args):
     called = lambda key: 'your Claude Code login' if key == 'main' else next(
         (named(l, p) for k, l, p in mine if k == key), key)
     choices = ', '.join([named(l, p) for _, l, p in mine] + ['login (your usual Claude Code login)'])
+    try:  # a settings file that doesn't read: saving over it would wipe the accounts
+        with open(CONFIG) as f:
+            if not isinstance(json.load(f), dict):
+                raise ValueError
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        sys.exit('ccd: %s does not read as settings; fix it first. Nothing changed.' % CONFIG)
     d = settings()
     if not name:
         first = primary()
         print('ccd: your primary account is %s. ccd primary off = no primary' % called(first) if first else
               'ccd: no primary account. Set one with ccd primary <name>. Yours: %s' % choices)
         return 0
-    if name.lower() in ('off', 'none'):
+    # An account's own name comes first: one called "Off" or "Login" is that account (`none` / `your Claude Code
+    # login` still say the others).
+    hit = [k for k, l, p in mine if k == name or name.lower() in (l.lower(), named(l, p).lower())]
+    if hit:
+        key = hit[0]
+    elif name.lower() in ('off', 'none'):
         d.pop('primary', None)
         save_settings(d)
         print('ccd: no primary account now: your chats are spread over your accounts as before')
         return 0
-    if name.lower() in LOGIN_WORDS or name.lower().startswith(LOGIN_WORDS[-1]):
+    elif name.lower() in LOGIN_WORDS or name.lower().startswith(LOGIN_WORDS[-1]):
         key = 'main'
-    else:
-        hit = [k for k, l, p in mine if k == name or name.lower() in (l.lower(), named(l, p).lower())]
-        if not hit:  # never a near match
-            sys.exit('ccd: no account called "%s". Yours: %s' % (name, choices))
-        key = hit[0]
+    else:  # never a near match
+        sys.exit('ccd: no account called "%s". Yours: %s' % (name, choices))
     d['primary'] = key
     save_settings(d)
     print('ccd: %s is your primary account: most new chats go to it. When it is full, they go to your others.'

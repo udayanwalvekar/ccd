@@ -262,6 +262,28 @@ class Primary(Clean):
             ccd.cmd_remove(['Home'])
         self.assertIsNone(ccd.primary())
 
+    def test_an_account_called_like_a_command_word_is_that_account(self):
+        self.add(TOKEN, 'Login')
+        self.add(OTHER, 'Off', ping=answering(by_token={TOKEN: (.1, .2, 'org-a'), OTHER: (.5, .6, 'org-b')}))
+        keys = {l: k for k, l, _ in ccd.added()}
+        self.primary('Login')
+        self.assertEqual(ccd.primary(), keys['Login'])
+        self.primary('off')
+        self.assertEqual(ccd.primary(), keys['Off'])
+        self.primary('none')
+        self.assertIsNone(ccd.primary())
+        self.primary('your claude code login')
+        self.assertEqual(ccd.primary(), 'main')
+
+    def test_a_settings_file_that_does_not_read_is_left_alone(self):
+        os.makedirs(ccd.HOME, exist_ok=True)
+        with open(ccd.CONFIG, 'w') as f:
+            f.write('{"accounts": [oops')
+        code, said = self.primary('login')
+        self.assertNotEqual(code, 0)
+        self.assertIn('Nothing changed', said)
+        self.assertEqual(open(ccd.CONFIG).read(), '{"accounts": [oops')
+
     def test_the_setting_keeps_the_accounts(self):
         self.add(TOKEN, 'Work')
         self.primary('Work')
