@@ -92,7 +92,7 @@ commands always win. It gets the words after its name, CCD_HOME (ccd's settings 
 chat's token. A login helper keeps your added accounts' tokens somewhere other than this Mac's Keychain, the way git
 and Docker ask a helper for a login: "token_helper": "<name>" in the settings runs ccd-token-<name> (or a full path)
 as `<helper> get|store|erase <account>`. A token goes in on stdin and comes back on stdout, never on a command line;
-`get` exits 1 when it has none. ccd asks it first and its own Keychain second; `ccd uninstall` leaves its tokens alone.
+`get` exits 1 when it has none, `erase` exits 0 once it's gone. ccd asks it first and its own Keychain second; `ccd uninstall` leaves its tokens alone.
 """
 import os, sys
 
@@ -138,7 +138,8 @@ REVOKED = 'the token was revoked or has run out'
 SECURITY = '/usr/bin/security'
 SERVICE = 'ccd'  # Keychain items: service "ccd", account = the account's key
 TOKEN_RE = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}')
-ADDON_WORD = re.compile(r'[a-z][a-z0-9-]*')  # a word that can name an add-on (ccd-<word>) or a login helper
+ADDON_WORD = re.compile(r'[a-z][a-z0-9-]*')  # a word that can name an add-on: ccd <word> runs ccd-<word>
+HELPER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')  # a login helper's name: "token_helper": "1password" etc.
 HELPER_WAIT = 20  # seconds a login helper may take (it may ask a server)
 
 
@@ -252,17 +253,38 @@ def addon_env():
     return env
 
 
-def helper():
-    """The login helper the settings name ("token_helper"), like git's credential helpers and Docker's: a word means
-    the program ccd-token-<word> on the PATH, a full path is used as it is. Its path; '' when one is named but can't
-    be run; None when none is named."""
+def on_path(name):
+    """A program on the PATH, only from a full folder path: an empty or relative PATH entry (a trailing ':', or
+    ./node_modules/.bin) would let whatever folder you are in supply it."""
+    p = shutil.which(name)
+    return p if p and os.path.isabs(p) else None
+
+
+def helper_named():
     name = settings().get('token_helper')
-    if not isinstance(name, str) or not name.strip():
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def helper():
+    """The login helper the settings name ("token_helper"), like git's credential helpers and Docker's: a name means
+    the program ccd-token-<name> on the PATH, a full path is used as it is. Its path; '' when one is named but can't
+    be run; None when none is named."""
+    name = helper_named()
+    if name is None:
         return None
-    name = name.strip()
     if os.path.isabs(name):
         return name if os.path.isfile(name) and os.access(name, os.X_OK) else ''
-    return (shutil.which('ccd-token-' + name) or '') if ADDON_WORD.fullmatch(name) else ''
+    return (on_path('ccd-token-' + name) or '') if HELPER_NAME.fullmatch(name) else ''
+
+
+def helper_missing():
+    """Why the named login helper can't be run, in words."""
+    name = helper_named() or ''
+    if os.path.isabs(name):
+        return 'the login helper in the settings ("token_helper") is not a program ccd can run: %s' % name
+    if not HELPER_NAME.fullmatch(name):
+        return 'the login helper name in the settings ("token_helper": "%s") is not one ccd can use' % name
+    return 'the login helper in the settings ("token_helper") is not installed: no ccd-token-%s on your PATH' % name
 
 
 def ask_helper(prog, verb, key, given=''):
@@ -311,6 +333,8 @@ def token_get(key):
         t = helper_get(prog, key)
         if t:
             return t
+    elif prog == '':
+        say_once('ccd: %s; using the Keychain' % helper_missing())
     if file_store():
         t = read_tokens().get(key)
         return t if isinstance(t, str) and t else None
@@ -329,7 +353,7 @@ def token_put(key, token):
     prog = helper()
     if prog is not None:  # a helper is named: the token goes there and nowhere else, or the add fails
         if not prog:
-            raise OSError('the login helper named in the settings ("token_helper") is not installed')
+            raise OSError(helper_missing())
         r = ask_helper(prog, 'store', key, token + '\n')
         if r.returncode or helper_get(prog, key) != token:
             raise OSError('the login helper did not keep it' + (': ' + last_line(r.stderr) if last_line(r.stderr) else ''))
@@ -351,21 +375,32 @@ def token_put(key, token):
 
 
 def token_del(key, helper_too=True):
-    """Forget an account's token: in the login helper (unless helper_too is off) and in ccd's own store."""
+    """Forget an account's token: in the login helper (unless helper_too is off) and in ccd's own store. Returns why
+    the helper didn't confirm it forgot it, or None."""
     prog = helper() if helper_too else None
-    if prog:
+    why = None
+    if prog == '':
+        why = helper_missing()
+    elif prog:
         try:
-            ask_helper(prog, 'erase', key)
-        except Exception:
-            pass
+            r = ask_helper(prog, 'erase', key)
+            if r.returncode:
+                why = 'the login helper did not confirm it' + (': ' + last_line(r.stderr) if last_line(r.stderr) else '')
+        except Exception as e:
+            why = "the login helper didn't answer (%s)" % type(e).__name__
     if file_store():
-        d = read_tokens()
-        if d.pop(key, None) is not None:
-            with open(os.open(TOKENS, os.O_WRONLY | os.O_TRUNC), 'w') as f:
-                json.dump(d, f)
-        return
+        drop_own(key)
+        return why
     subprocess.run([SECURITY, 'delete-generic-password', '-s', SERVICE, '-a', key] + keychain(),
                    capture_output=True, timeout=5)
+    return why
+
+
+def drop_own(key):
+    d = read_tokens()
+    if d.pop(key, None) is not None:
+        with open(os.open(TOKENS, os.O_WRONLY | os.O_TRUNC), 'w') as f:
+            json.dump(d, f)
 
 
 def ping(acct):
@@ -2072,7 +2107,7 @@ def cmd_remove(args):
         sys.exit('ccd: no account called "%s". Yours: %s' % (name, ', '.join(named(l, p) for _, l, p in mine)
                                                              or 'none added yet'))
     key, label, plan = hit[0]
-    token_del(key)
+    left = token_del(key)
     forget(key)
     d = settings()
     d['accounts'] = [a for a in d.get('accounts') or [] if not (isinstance(a, dict) and a.get('key') == key)]
@@ -2080,6 +2115,8 @@ def cmd_remove(args):
         del d['primary']
     save_settings(d)
     print('ccd: removed %s' % named(label, plan))
+    if left:
+        print('ccd: but its token may still be with the login helper: %s' % left, file=sys.stderr)
     return 0
 
 
@@ -2288,7 +2325,7 @@ def addon(word):
     ccd-token-* programs are login helpers, not commands."""
     if word in COMMANDS or not ADDON_WORD.fullmatch(word) or word.startswith('token-'):
         return None
-    return shutil.which('ccd-' + word)
+    return on_path('ccd-' + word)
 
 
 def addons():
@@ -3869,21 +3906,23 @@ except Exception:
     pass  # no readable Keychain login; the session's own login is used instead
 
 # ccd's list (ccd add / ccd remove): its names, its tokens: from the login helper the settings name ("token_helper",
-# as ccd runs it: `<helper> get <key>`, token on stdout), else ccd's Keychain items (service "ccd", made by
-# /usr/bin/security, so reading them back through it never prompts).
+# run as ccd runs it: helper get KEY, the token on stdout), else ccd's Keychain items (service "ccd", made by
+# /usr/bin/security, so reading them back through it never prompts). (No backquote anywhere in this script: one
+# would end the String.raw around it.)
 home = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'ccd')
 try: conf = json.load(open(os.path.join(home, 'config.json')))
 except Exception: conf = {}
 if not isinstance(conf, dict): conf = {}
 ccd = conf.get('accounts') or []
 helper = conf.get('token_helper').strip() if isinstance(conf.get('token_helper'), str) else ''
-if helper and not os.path.isabs(helper):
-    helper = (shutil.which('ccd-token-' + helper) or '') if re.fullmatch(r'[a-z][a-z0-9-]*', helper) else ''
+if helper and not os.path.isabs(helper):  # by name: only from a full folder on the PATH, as ccd finds it
+    helper = shutil.which('ccd-token-' + helper) if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', helper) else ''
+    helper = helper if helper and os.path.isabs(helper) else ''
 def from_helper(key):
     if not helper: return ''
     env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
     env['CCD_HOME'] = home
-    try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=20, env=env)
+    try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=12, env=env)
     except Exception: return ''
     t = r.stdout.strip()
     return t if r.returncode == 0 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', t) else ''

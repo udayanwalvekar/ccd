@@ -122,14 +122,30 @@ class AddonCommands(unittest.TestCase):
 
     def test_ccdm_and_ccdr_never_run_add_ons(self):
         program(self.bin, 'ccd-hello', ADDON)
-        link = os.path.join(self.bin, 'ccdr')
-        os.symlink(os.path.abspath(PROGRAM), link)
-        with mock.patch.object(ccd.sys, 'argv', [link, 'hello']), mock.patch.object(ccd.os, 'execve') as ex, \
-                mock.patch.object(ccd, 'self_update', side_effect=SystemExit(0)), \
-                mock.patch.dict(os.environ, {'PATH': self.bin}):
-            with self.assertRaises(SystemExit):
-                ccd.main()
-        ex.assert_not_called()
+        for name in ('ccdm', 'ccdr', 'ccd'):
+            link = os.path.join(self.bin, name)
+            os.symlink(os.path.abspath(PROGRAM), link)
+            with mock.patch.object(ccd.sys, 'argv', [link, 'hello']), \
+                    mock.patch.object(ccd.os, 'execve', side_effect=SystemExit(7)) as ex, \
+                    mock.patch.object(ccd, 'self_update', side_effect=SystemExit(0)), \
+                    mock.patch.dict(os.environ, {'PATH': self.bin}):
+                with self.assertRaises(SystemExit):
+                    ccd.main()
+            if name == 'ccd':  # the control: the same words under the name ccd do run it
+                ex.assert_called_once()
+            else:
+                ex.assert_not_called()
+
+    def test_an_add_on_is_never_taken_from_the_folder_you_are_in(self):
+        program(self.bin, 'ccd-hello', ADDON)
+        here = os.getcwd()
+        os.chdir(self.bin)  # reachable only through an empty PATH entry (= this folder)
+        try:
+            with mock.patch.dict(os.environ, {'PATH': '/no-such-folder:'}):
+                self.assertIsNone(ccd.addon('hello'))
+                self.assertEqual(ccd.addons(), [])
+        finally:
+            os.chdir(here)
 
 
 class LoginHelper(unittest.TestCase):
@@ -168,6 +184,39 @@ class LoginHelper(unittest.TestCase):
         self.assertEqual(ccd.helper(), '')
         ccd.save_settings({})
         self.assertIsNone(ccd.helper())
+
+    def test_a_helper_name_can_be_any_plain_name_and_a_bad_one_is_explained(self):
+        program(self.bin, 'ccd-token-1password', HELPER)
+        program(self.bin, 'ccd-token-My_Vault.2', HELPER)
+        self.use('1password')
+        self.assertTrue(ccd.helper().endswith('ccd-token-1password'))
+        self.use('My_Vault.2')
+        self.assertTrue(ccd.helper().endswith('ccd-token-My_Vault.2'))
+        self.use('../evil')
+        self.assertEqual(ccd.helper(), '')
+        self.assertIn('is not one ccd can use', ccd.helper_missing())
+        self.use('missing')
+        self.assertIn('no ccd-token-missing on your PATH', ccd.helper_missing())
+
+    def test_a_helper_is_never_taken_from_the_folder_you_are_in(self):
+        self.use('test')
+        here = os.getcwd()
+        os.chdir(self.bin)
+        try:
+            with mock.patch.dict(os.environ, {'PATH': '/no-such-folder:'}):
+                self.assertEqual(ccd.helper(), '')
+        finally:
+            os.chdir(here)
+
+    def test_a_missing_helper_is_said_once_and_the_old_store_is_used(self):
+        ccd.save_settings({})
+        ccd.token_put('old', TOK_LOCAL)
+        self.use('missing')
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ccd.token_get('old'), TOK_LOCAL)
+            self.assertEqual(ccd.token_get('old'), TOK_LOCAL)
+        self.assertEqual(err.getvalue().count('no ccd-token-missing on your PATH'), 1)
 
     def test_a_new_token_goes_to_the_helper_and_nowhere_else(self):
         self.use('test')
@@ -210,14 +259,41 @@ class LoginHelper(unittest.TestCase):
             ccd.token_put('work', TOK_A)
         self.assertEqual(ccd.read_tokens(), {})
 
-    def test_remove_erases_in_the_helper_and_uninstall_does_not(self):
-        self.use('test')
+    def test_ccd_remove_erases_the_token_in_the_helper(self):
+        self.use('test', accounts=('work', 'home'))
         ccd.token_put('work', TOK_A)
         ccd.token_put('home', TOK_B)
-        ccd.token_del('work', helper_too=False)  # what ccd uninstall does: the helper may serve other Macs
-        self.assertEqual(set(self.held()), {'work', 'home'})
-        ccd.token_del('work')  # what ccd remove does
+        with redirect_stderr(io.StringIO()) as err, mock.patch('sys.stdout', io.StringIO()):
+            self.assertEqual(ccd.cmd_remove(['Work']), 0)
         self.assertEqual(set(self.held()), {'home'})
+        self.assertEqual(err.getvalue(), '')
+
+    def test_ccd_remove_says_when_the_helper_may_still_hold_the_token(self):
+        self.use('test', accounts=('work',))
+        ccd.token_put('work', TOK_A)
+        self.use('missing', accounts=('work',))
+        with redirect_stderr(io.StringIO()) as err, mock.patch('sys.stdout', io.StringIO()) as out:
+            ccd.cmd_remove(['Work'])
+        self.assertIn('removed Work', out.getvalue())
+        self.assertIn('may still be with the login helper', err.getvalue())
+
+    def test_ccd_uninstall_leaves_the_helpers_tokens(self):
+        self.use('test', accounts=('work', 'home'))
+        ccd.token_put('work', TOK_A)
+        ccd.token_put('home', TOK_B)
+        path = self.bin + os.pathsep + '/usr/bin:/bin'  # (the stand-in helper runs on /usr/bin's python3)
+        # Fails closed: the program it would remove is a name that doesn't exist, /usage's switch-off is a stand-in,
+        # and the settings are the throwaway ones, so nothing outside the throwaway folders can be touched.
+        with mock.patch.object(ccd, 'usage_screen_off'), \
+                mock.patch.object(ccd.sys, 'argv', [os.path.join(self.bin, 'no-such-ccd')]), \
+                mock.patch.dict(os.environ, {'PATH': path}), mock.patch('sys.stdout', io.StringIO()):
+            self.assertEqual(ccd.cmd_uninstall(['--yes']), 0)
+        self.assertEqual(self.held(), {'work': TOK_A, 'home': TOK_B})  # the helper may serve other Macs
+        self.assertFalse(os.path.exists(ccd.CONFIG))  # ccd's own settings did go
+        self.use('test')  # the control: with the same PATH, the helper does run and erase
+        with mock.patch.dict(os.environ, {'PATH': path}):
+            self.assertIsNone(ccd.token_del('home'))
+        self.assertEqual(self.held(), {'work': TOK_A})
 
     def test_accounts_come_from_the_helper_in_the_settings_order_and_no_chat_token_reaches_it(self):
         self.use('test', accounts=('work', 'home', 'gone'))

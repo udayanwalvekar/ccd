@@ -74,21 +74,23 @@ except Exception:
     pass  # no readable Keychain login; the session's own login is used instead
 
 # ccd's list (ccd add / ccd remove): its names, its tokens: from the login helper the settings name ("token_helper",
-# as ccd runs it: `<helper> get <key>`, token on stdout), else ccd's Keychain items (service "ccd", made by
-# /usr/bin/security, so reading them back through it never prompts).
+# run as ccd runs it: helper get KEY, the token on stdout), else ccd's Keychain items (service "ccd", made by
+# /usr/bin/security, so reading them back through it never prompts). (No backquote anywhere in this script: one
+# would end the String.raw around it.)
 home = os.environ.get('CCD_HOME') or os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'ccd')
 try: conf = json.load(open(os.path.join(home, 'config.json')))
 except Exception: conf = {}
 if not isinstance(conf, dict): conf = {}
 ccd = conf.get('accounts') or []
 helper = conf.get('token_helper').strip() if isinstance(conf.get('token_helper'), str) else ''
-if helper and not os.path.isabs(helper):
-    helper = (shutil.which('ccd-token-' + helper) or '') if re.fullmatch(r'[a-z][a-z0-9-]*', helper) else ''
+if helper and not os.path.isabs(helper):  # by name: only from a full folder on the PATH, as ccd finds it
+    helper = shutil.which('ccd-token-' + helper) if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', helper) else ''
+    helper = helper if helper and os.path.isabs(helper) else ''
 def from_helper(key):
     if not helper: return ''
     env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
     env['CCD_HOME'] = home
-    try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=20, env=env)
+    try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=12, env=env)
     except Exception: return ''
     t = r.stdout.strip()
     return t if r.returncode == 0 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', t) else ''
