@@ -212,6 +212,84 @@ class Remove(Clean):
         self.assertIn('/logout', said)
 
 
+class Primary(Clean):
+    def primary(self, *words):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = ccd.cmd_primary(list(words))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue() + err.getvalue() + (code if isinstance(code, str) else '')
+
+    def test_set_say_and_switch_off(self):
+        self.add(TOKEN, 'Work', '200')
+        code, said = self.primary()
+        self.assertEqual(code, 0)
+        self.assertIn('no primary account', said)
+        self.assertIn('Work ($200)', said)  # what can be picked
+        code, said = self.primary('Work ($200)')
+        self.assertEqual((code, ccd.primary()), (0, 'work'))
+        self.assertIn('Work ($200) is your primary account', said)
+        self.assertIn('your primary account is Work ($200)', self.primary()[1])
+        self.assertEqual(self.primary('off')[0], 0)
+        self.assertIsNone(ccd.primary())
+        self.assertEqual([a[0] for a in ccd.added()], ['work'])  # the account itself stays
+
+    def test_the_usual_login_can_be_the_primary(self):
+        for words in (['login'], ['main'], ['Your', 'Claude', 'Code', 'login', '($200)']):
+            ccd.save_settings({})
+            self.assertEqual(self.primary(*words)[0], 0)
+            self.assertEqual(ccd.primary(), 'main')
+
+    def test_a_name_that_matches_nobody_changes_nothing(self):
+        self.add(TOKEN, 'Work')
+        self.primary('work')
+        code, said = self.primary('wor')  # never a near match
+        self.assertNotEqual(code, 0)
+        self.assertIn('Yours: Work', said)
+        self.assertEqual(ccd.primary(), 'work')
+
+    def test_removing_the_primary_account_clears_it(self):
+        self.add(TOKEN, 'Work')
+        self.add(OTHER, 'Home', ping=answering(by_token={TOKEN: (.1, .2, 'org-a'), OTHER: (.5, .6, 'org-b')}))
+        self.assertEqual([a[0] for a in ccd.added()], ['work', 'home'])
+        self.primary('Home')
+        with redirect_stdout(io.StringIO()):
+            ccd.cmd_remove(['Work'])
+        self.assertEqual(ccd.primary(), 'home')  # another account removed: the primary stays
+        with redirect_stdout(io.StringIO()):
+            ccd.cmd_remove(['Home'])
+        self.assertIsNone(ccd.primary())
+
+    def test_an_account_called_like_a_command_word_is_that_account(self):
+        self.add(TOKEN, 'Login')
+        self.add(OTHER, 'Off', ping=answering(by_token={TOKEN: (.1, .2, 'org-a'), OTHER: (.5, .6, 'org-b')}))
+        keys = {l: k for k, l, _ in ccd.added()}
+        self.primary('Login')
+        self.assertEqual(ccd.primary(), keys['Login'])
+        self.primary('off')
+        self.assertEqual(ccd.primary(), keys['Off'])
+        self.primary('none')
+        self.assertIsNone(ccd.primary())
+        self.primary('your claude code login')
+        self.assertEqual(ccd.primary(), 'main')
+
+    def test_a_settings_file_that_does_not_read_is_left_alone(self):
+        os.makedirs(ccd.HOME, exist_ok=True)
+        with open(ccd.CONFIG, 'w') as f:
+            f.write('{"accounts": [oops')
+        code, said = self.primary('login')
+        self.assertNotEqual(code, 0)
+        self.assertIn('Nothing changed', said)
+        self.assertEqual(open(ccd.CONFIG).read(), '{"accounts": [oops')
+
+    def test_the_setting_keeps_the_accounts(self):
+        self.add(TOKEN, 'Work')
+        self.primary('Work')
+        self.assertEqual(json.load(open(ccd.CONFIG))['accounts'][0]['key'], 'work')
+
+
 class ReadingTheToken(unittest.TestCase):
     def test_a_token_on_one_line(self):
         self.assertEqual(ccd.tokens_in('Your OAuth token (valid for 1 year):\n\n%s\n\nStore this token securely.' % TOKEN)[-1], TOKEN)
