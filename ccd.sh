@@ -165,7 +165,8 @@ def settings():
 
 def save_settings(d):
     os.makedirs(HOME, mode=0o700, exist_ok=True)
-    tmp = CONFIG + '.tmp'
+    tmp = '%s.%d.%d.tmp' % (CONFIG, os.getpid(), threading.get_ident())  # its own file: two ccds saving at once never
+    #                                                                   write into one half-written file
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
         json.dump(d, f, indent=2)
         f.write('\n')
