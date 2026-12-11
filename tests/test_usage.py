@@ -35,7 +35,7 @@ def limits(org, five, week):
 
 class AccountCheck(unittest.TestCase):
     def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0, helper=None,
-                  helper_name=None):
+                  helper_name=None, helper_many=False):
         """login: the Claude Code login's token (None = none in the Keychain; 'expired:<tok>' = past its expiry).
         added: [(key, label, plan, token)]. answers: token -> headers. helper: key -> token held by a login helper
         (the settings then name one). Returns the JSON the drawing gets."""
@@ -61,6 +61,11 @@ class AccountCheck(unittest.TestCase):
         def security(cmd, **kw):
             if os.path.basename(cmd[0]) == 'ccd-token-test':  # the login helper: `get <key>`, the token on stdout
                 self.helper_calls.append((cmd[1:], kw.get('env')))
+                if cmd[1] == 'get-many':  # `get-many <key> ...`: "<key> <token>" lines; an older helper refuses it
+                    if not helper_many:
+                        return subprocess.CompletedProcess(cmd, 2, '', 'usage: get|store|erase <key>\n')
+                    return subprocess.CompletedProcess(cmd, 0, ''.join('%s %s\n' % (k, (helper or {})[k])
+                                                                       for k in cmd[2:] if k in (helper or {})), '')
                 value = (helper or {}).get(cmd[2])
                 return subprocess.CompletedProcess(cmd, 0 if value else 1, (value or '') + '\n', '')
             service = cmd[cmd.index('-s') + 1]
@@ -133,10 +138,26 @@ class AccountCheck(unittest.TestCase):
                              env={'CLAUDE_CODE_OAUTH_TOKEN': 'tok-chat'})
         self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)', 'Old ($100)'])
         self.assertEqual(got['rows'][0]['five'], 0.1)
-        self.assertEqual(sorted(c for c, _ in self.helper_calls), [['get', 'g'], ['get', 'o'], ['get', 'w']])
+        # An older helper refuses the one ask for every account: then each account is asked on its own.
+        self.assertEqual(sorted(c for c, _ in self.helper_calls),
+                         [['get', 'g'], ['get', 'o'], ['get', 'w'], ['get-many', 'w', 'o', 'g']])
         for _, env in self.helper_calls:  # the helper is started with its own environment, without the chat's token
             self.assertIsNotNone(env)
             self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', env)
+
+    def test_a_helper_that_answers_for_every_account_at_once_is_asked_once(self):
+        tok_w, tok_o = 'sk-ant-oat01-' + 'w' * 30, 'sk-ant-oat01-' + 'o' * 30
+        got = self.run_check(added=[('w', 'Work', 200, None), ('o', 'Old', 100, 'tok-o'), ('g', 'Gone', 100, None)],
+                             helper={'w': tok_w}, helper_many=True,
+                             answers={tok_w: limits('org-w', 0.1, 0.2), 'tok-o': limits('org-o', 0.3, 0.4)})
+        self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)', 'Old ($100)'])  # Old: from the Keychain
+        self.assertEqual([c for c, _ in self.helper_calls], [['get-many', 'w', 'o', 'g']])
+
+    def test_a_login_is_never_shown_as_an_account_name(self):
+        tok = 'sk-ant-oat01-' + 'w' * 30
+        got = self.run_check(added=[('w', tok, 200, tok)], answers={tok: limits('org-w', 0.1, 0.2)})
+        self.assertEqual([r['label'] for r in got['rows']], ['name hidden (it looked like a login) ($200)'])
+        self.assertNotIn(tok, json.dumps(got))
 
     def test_a_login_helper_named_by_a_word_is_found_on_the_path_only_in_a_full_folder(self):
         folder = tempfile.mkdtemp(prefix='ccd-usage-bin-')
@@ -148,7 +169,7 @@ class AccountCheck(unittest.TestCase):
         got = self.run_check(added=[('w', 'Work', 200, None)], helper={'w': tok}, helper_name='test',
                              answers={tok: limits('org-w', 0.1, 0.2)}, env={'PATH': folder})
         self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)'])
-        self.assertEqual(self.helper_calls[0][0], ['get', 'w'])
+        self.assertEqual([c for c, _ in self.helper_calls], [['get-many', 'w'], ['get', 'w']])
         here = os.getcwd()
         os.chdir(folder)  # the same program reached only through an empty PATH entry (this folder): never used
         try:
