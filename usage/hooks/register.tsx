@@ -94,7 +94,24 @@ def from_helper(key):
     except Exception: return ''
     t = r.stdout.strip()
     return t if r.returncode == 0 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', t) else ''
-def token_of(key): return from_helper(key) or security('-s', 'ccd', '-a', key)
+def many_from_helper(keys):  # every account in one ask (ccd 1.9.0): {key: token}, or None = ask one at a time
+    if not helper or not keys: return None
+    env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
+    env['CCD_HOME'] = home
+    try: r = subprocess.run([helper, 'get-many'] + list(keys), capture_output=True, text=True, timeout=12, env=env)
+    except Exception: return None
+    if r.returncode != 0: return None
+    got = {}
+    for line in r.stdout.splitlines():
+        if not line.strip(): continue
+        w = line.split()
+        if len(w) != 2 or w[0] not in keys or not re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', w[1]): return None
+        got[w[0]] = w[1]
+    return got or None
+many = None
+def token_of(key):
+    if many is not None: return many.get(key) or security('-s', 'ccd', '-a', key)
+    return from_helper(key) or security('-s', 'ccd', '-a', key)
 token, pick = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), os.environ.get('CCD_ACCOUNT')
 rows, seen, listed = [], set(), []
 for a in ccd:
@@ -102,9 +119,11 @@ for a in ccd:
     if not isinstance(key, str) or not key or key in seen: continue
     seen.add(key)
     label = str(a.get('label') or key)
+    if 'sk-ant-' in label.lower(): label = 'name hidden (it looked like a login)'  # never a login on screen
     if a.get('plan') and not re.search(r'\$\d', label): label += ' ($%s)' % a['plan']
     listed.append((key, label))
-if helper and listed:  # a helper may ask a server: every account at once
+if helper and listed:  # a helper may ask a server: every account in one ask, else every account at once
+    many = many_from_helper([key for key, _ in listed])
     with ThreadPoolExecutor(len(listed)) as pool: tokens = list(pool.map(lambda kl: token_of(kl[0]), listed))
 else:
     tokens = [token_of(key) for key, _ in listed]

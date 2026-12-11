@@ -43,6 +43,19 @@ if os.environ.get('FAKE_GARBAGE'):
     print('not a token')
     sys.exit(0)
 d = json.load(open(store)) if os.path.exists(store) else {}
+if verb == 'get-many':
+    if os.environ.get('FAKE_NO_MANY'):  # an older helper: quietly does nothing with a verb it doesn't know
+        sys.exit(0)
+    if os.environ.get('FAKE_MANY_FAIL'):
+        print('the server did not answer', file=sys.stderr)
+        sys.exit(2)
+    if os.environ.get('FAKE_MANY_GARBAGE'):
+        print('work')
+        sys.exit(0)
+    for k in sys.argv[2:]:
+        if k in d:
+            print(k, d[k])
+    sys.exit(0)
 if verb == 'get':
     if key in d:
         print(d[key])
@@ -305,6 +318,40 @@ class LoginHelper(unittest.TestCase):
         self.assertEqual([(a['key'], a['token']) for a in got], [('work', TOK_A), ('home', TOK_B)])
         self.assertFalse(any(c['chat_token'] for c in self.calls()))
 
+    def accounts(self, **fake):
+        with mock.patch.object(ccd, 'login', return_value=None), mock.patch.dict(os.environ, fake):
+            return [(a['key'], a['token']) for a in ccd.accounts()]
+
+    def test_every_account_comes_in_one_ask_when_the_helper_can(self):
+        self.use('test', accounts=('work', 'home', 'gone'))
+        ccd.token_put('work', TOK_A)
+        ccd.token_put('home', TOK_B)
+        open(self.log, 'w').close()
+        self.assertEqual(self.accounts(), [('work', TOK_A), ('home', TOK_B)])
+        self.assertEqual([c['words'] for c in self.calls()], [['get-many', 'work', 'home', 'gone']])
+
+    def test_a_helper_without_get_many_is_asked_one_account_at_a_time(self):
+        self.use('test', accounts=('work', 'home'))
+        ccd.token_put('work', TOK_A)
+        ccd.token_put('home', TOK_B)
+        for fake in ({'FAKE_NO_MANY': '1'}, {'FAKE_MANY_FAIL': '1'}, {'FAKE_MANY_GARBAGE': '1'}):
+            open(self.log, 'w').close()
+            ccd.SAID.clear()
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(self.accounts(**fake), [('work', TOK_A), ('home', TOK_B)], fake)
+            self.assertEqual(sorted(c['words'][0] for c in self.calls()), ['get', 'get', 'get-many'], fake)
+            self.assertEqual(err.getvalue(), '', fake)  # nothing to say: the one-at-a-time asks worked
+
+    def test_an_account_the_one_ask_left_out_comes_from_ccds_own_store(self):
+        ccd.save_settings({})
+        ccd.token_put('old', TOK_LOCAL)  # kept before any helper was set up
+        self.use('test', accounts=('work', 'old'))
+        ccd.token_put('work', TOK_A)
+        open(self.log, 'w').close()
+        self.assertEqual(self.accounts(), [('work', TOK_A), ('old', TOK_LOCAL)])
+        self.assertEqual([c['words'] for c in self.calls()], [['get-many', 'work', 'old']])
+
     def test_without_a_helper_nothing_changes(self):
         ccd.save_settings({'accounts': [{'key': 'work', 'label': 'Work', 'plan': 200}]})
         ccd.token_put('work', TOK_A)
@@ -312,6 +359,52 @@ class LoginHelper(unittest.TestCase):
         with mock.patch.object(ccd, 'login', return_value=None):
             self.assertEqual([a['token'] for a in ccd.accounts()], [TOK_A])
         self.assertEqual(self.calls(), [])  # the helper on the PATH is never run unless the settings name it
+
+
+class LoginAsName(unittest.TestCase):
+    """11 Dec 2026: an account named with its own login went out as its name in Claude Code's report, onto the CCD
+    usage page. Such a name is refused, renamed if already kept, and never sent."""
+
+    def setUp(self):
+        for p in (ccd.CONFIG, ccd.TOKENS):
+            if os.path.exists(p):
+                os.remove(p)
+        ccd.SAID.clear()
+
+    def test_ccd_add_refuses_a_login_as_the_name(self):
+        for words in ([TOK_A], ['200', TOK_A], ['My', TOK_A.upper()]):
+            with mock.patch.object(sys, 'stdin', io.StringIO(TOK_B)), self.assertRaises(SystemExit) as stop:
+                ccd.cmd_add(words)
+            self.assertIn('that is a Claude login, not a name', str(stop.exception))
+            self.assertNotIn(TOK_A, str(stop.exception))
+        self.assertEqual(ccd.added(), [])
+        self.assertEqual(ccd.read_tokens(), {})
+
+    def test_an_account_already_named_with_a_login_is_renamed_once_and_said(self):
+        ccd.save_settings({'accounts': [{'key': 'work', 'label': 'Work', 'plan': 200},
+                                        {'key': 'sk-ant-oat01-abcdefghij', 'label': TOK_A, 'plan': 100},
+                                        {'key': 'account-3', 'label': 'Account 3', 'plan': 100}]})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            got = ccd.added()
+            again = ccd.added()
+        self.assertEqual(got, [('work', 'Work', 200), ('sk-ant-oat01-abcdefghij', 'Account 4', 100),
+                               ('account-3', 'Account 3', 100)])
+        self.assertEqual(again, got)
+        self.assertNotIn(TOK_A, read(ccd.CONFIG))
+        self.assertEqual(err.getvalue().count('renamed it Account 4'), 1)
+        self.assertNotIn(TOK_A, err.getvalue())
+
+    def test_a_login_never_goes_out_as_the_account_name(self):
+        env = {}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            ccd.name_account(env, {'key': 'x', 'label': TOK_A, 'org': 'org-1'})
+        self.assertNotIn('sk-ant', env['OTEL_RESOURCE_ATTRIBUTES'])
+        self.assertIn('ccd.account=name%20hidden', env['OTEL_RESOURCE_ATTRIBUTES'])
+        env = {}
+        with mock.patch.object(ccd, 'usage_on', return_value=True):
+            ccd.name_account(env, {'key': 'x', 'label': 'Work', 'org': 'org-1'})
+        self.assertIn('ccd.account=Work', env['OTEL_RESOURCE_ATTRIBUTES'])
 
 
 if __name__ == '__main__':

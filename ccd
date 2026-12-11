@@ -45,6 +45,9 @@ chat's token. A login helper keeps your added accounts' tokens somewhere other t
 and Docker ask a helper for a login: "token_helper": "<name>" in the settings runs ccd-token-<name> (or a full path)
 as `<helper> get|store|erase <account>`. A token goes in on stdin and comes back on stdout, never on a command line;
 `get` exits 1 when it has none, `erase` exits 0 once it's gone. ccd asks it first and its own Keychain second; `ccd uninstall` leaves its tokens alone.
+A helper may also answer `<helper> get-many <account> <account> ...` (one ask for every account, for a helper that
+asks a server): one line `<account> <token>` per token it has, exit 0. ccd asks that first at a chat start; a helper
+that fails it or prints nothing is asked one account at a time instead, as before.
 """
 import os, sys
 
@@ -74,7 +77,7 @@ import math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.8.0'
+VERSION = '1.9.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -121,12 +124,39 @@ def save_settings(d):
     os.replace(tmp, CONFIG)
 
 
+LOGIN_IN_NAME = re.compile(r'sk-ant-', re.I)
+HIDDEN_NAME = 'name hidden (it looked like a login)'
+
+
+def looks_like_login(text):
+    """A name that holds a Claude login (11 Dec 2026: an account named with its own login went out as its name in
+    Claude Code's report, onto a usage page others read). Such a name is never kept, shown or sent."""
+    return bool(LOGIN_IN_NAME.search(text or ''))
+
+
 def added():
-    """The accounts added with `ccd add`: [(key, label, plan in dollars or None)]."""
-    out = []
-    for a in settings().get('accounts') or []:
+    """The accounts added with `ccd add`: [(key, label, plan in dollars or None)]. An account named with a login is
+    renamed "Account <n>" in the settings the first time it is read, and ccd says so."""
+    out, d, renamed = [], settings(), []
+    for a in d.get('accounts') or []:
         if isinstance(a, dict) and isinstance(a.get('key'), str) and isinstance(a.get('label'), str):
+            if looks_like_login(a['label']):
+                taken = {x.get('label', '').lower() for x in d['accounts'] if isinstance(x, dict)
+                         and isinstance(x.get('label'), str)}
+                n = len(out) + 2
+                while 'account %d' % n in taken:
+                    n += 1
+                a['label'] = 'Account %d' % n
+                renamed.append(a['label'])
             out.append((a['key'], a['label'], a.get('plan') if a.get('plan') in (20, 100, 200) else None))
+    if renamed:
+        try:
+            save_settings(d)
+            say_once('ccd: an account was named with its login, so ccd renamed it %s. Change the name in %s if '
+                     'you like; make a new login for that account too (claude setup-token), as the old one was '
+                     'written where it should not be.' % (' and '.join(renamed), CONFIG))
+        except OSError:
+            pass
     return out
 
 
@@ -275,14 +305,40 @@ def helper_get(prog, key):
     return None
 
 
+def helper_get_many(prog, keys):
+    """Every account's token in one ask (`<helper> get-many <key> ...`, 11 Dec 2026: a helper that asks a server over a
+    slow line pays for that line once, not once per account): {key: token} for the ones it has, or None when this
+    helper can't answer that way (fails, can't run, prints something else, or prints nothing: a helper that doesn't
+    know get-many may quietly do nothing, the way git's credential helpers ignore what they don't know). None = ask
+    it one account at a time. Says nothing itself: the one-at-a-time asks say what went wrong."""
+    try:
+        r = subprocess.run([prog, 'get-many'] + list(keys), capture_output=True, text=True, timeout=HELPER_WAIT,
+                           env=addon_env())
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    got = {}
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        words = line.split()
+        if len(words) != 2 or words[0] not in keys or not TOKEN_RE.fullmatch(words[1]):
+            return None
+        got[words[0]] = words[1]
+    return got or None
+
+
 def store_name():
     return 'the login helper' if helper() is not None else 'the Keychain'
 
 
-def token_get(key):
+def token_get(key, many=None):
+    """An added account's token: the login helper's (from its one ask for every account, `many`, when there was one),
+    then ccd's own store."""
     prog = helper()
     if prog:
-        t = helper_get(prog, key)
+        t = many.get(key) if many is not None else helper_get(prog, key)
         if t:
             return t
     elif prog == '':
@@ -526,9 +582,11 @@ def named(label, plan):
 def accounts():
     out = [a for a in [login()] if a]
     mine = added()
-    if mine and helper():  # a helper may ask a server: every account at once, not one after another
+    prog = helper()
+    if mine and prog:  # a helper may ask a server: every account in one ask, else every account at once
+        many = helper_get_many(prog, [key for key, _, _ in mine])
         with ThreadPoolExecutor(len(mine)) as pool:
-            got = list(pool.map(lambda a: token_get(a[0]), mine))
+            got = list(pool.map(lambda a: token_get(a[0], many), mine))
     else:
         got = [token_get(key) for key, _, _ in mine]
     for (key, label, plan), t in zip(mine, got):
@@ -1457,7 +1515,8 @@ def name_account(env, acct):
     keep = [p for p in (env.get('OTEL_RESOURCE_ATTRIBUTES') or '').split(',') if p.strip() and not p.strip().startswith('ccd.')]
     if acct and usage_on():
         org = acct.get('org') or (login_org() if acct.get('key') == 'main' else None) or ''
-        keep += ['ccd.account=' + urllib.parse.quote(acct.get('label') or acct.get('key') or '', safe='')]
+        name = acct.get('label') or acct.get('key') or ''
+        keep += ['ccd.account=' + urllib.parse.quote(HIDDEN_NAME if looks_like_login(name) else name, safe='')]
         keep += ['ccd.account_org=' + urllib.parse.quote(org, safe='')] if org else []
     if keep:
         env['OTEL_RESOURCE_ATTRIBUTES'] = ','.join(keep)
@@ -1904,6 +1963,9 @@ def cmd_add(args):
         else:
             words.append(w)
     name = ' '.join(words).strip()
+    if looks_like_login(name):
+        sys.exit('ccd add: nothing added: that is a Claude login, not a name. Give the account a name '
+                 '(ccd add Work 200); ccd asks for the login, or takes it on stdin.')
     if not sys.stdin.isatty():  # a script or an agent: the token comes on stdin, never as a word
         token = sys.stdin.read().strip()
         if not TOKEN_RE.fullmatch(token):
@@ -1984,6 +2046,9 @@ def add_here(ask, name='', plan=None):
                         hint='Whose it is works best, e.g. "Work" or "Personal"')
         if name is None:
             return 130
+        if looks_like_login(name):
+            ask.say([[('  ✗ ', warm), ("That's the login, not a name for it.", '')], [('    Nothing added.', dim)]])
+            return 1
     if plan is None:
         p = ask.choose('Which plan is it on?', [(label, note) for _, label, note in PLANS],
                        note='ccd 200 then starts only on $200 accounts; it changes nothing else')
