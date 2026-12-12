@@ -252,6 +252,20 @@ class Launch(unittest.TestCase):
         self.assertEqual(os.read(fd, 4096), b'')  # the login, nothing after it: the write end is closed
         os.close(fd)
 
+    def test_the_pipe_never_lands_on_stdin_stdout_or_stderr(self):
+        saved = os.dup(0)
+        try:
+            os.close(0)  # a script that started ccd with stdin closed: os.pipe() would hand back 0
+            env, fd = ccd.by_pipe({'CLAUDE_CODE_OAUTH_TOKEN': 'tok-x'})
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+        self.assertGreaterEqual(fd, 3)
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'], str(fd))
+        self.assertTrue(os.get_inheritable(fd))
+        self.assertEqual(os.read(fd, 4096), b'tok-x')
+        os.close(fd)
+
     def test_login_pipe_false_hands_the_login_over_as_before(self):
         with mock.patch.object(ccd, 'settings', return_value={'login_pipe': False}):
             call, _, _ = run(['200'], [acct('a200', 200)])

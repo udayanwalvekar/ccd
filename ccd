@@ -75,7 +75,7 @@ if __name__ == '__main__':
     run_named()
 
 import datetime, glob, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
-import math, time, tty
+import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -256,6 +256,10 @@ def by_pipe(env):
         os.write(w, token.encode())  # ~110 bytes: far under a pipe's buffer, so this never waits on claude
     finally:
         os.close(w)
+    if r < 3:  # started with stdin/out/err closed: the pipe would become claude's input (and -p reads that as words)
+        r2 = fcntl.fcntl(r, fcntl.F_DUPFD, 3)
+        os.close(r)
+        r = r2
     os.set_inheritable(r, True)
     env['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'] = str(r)
     return env, r
