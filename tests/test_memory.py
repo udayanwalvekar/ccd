@@ -121,7 +121,9 @@ class Memory(unittest.TestCase):
         ccd.remember([{'key': 'dead', 'error': ccd.REVOKED},
                       {'key': 'off', 'error': 'its organisation has switched Claude Code off', 'off': True},
                       {'key': 'flaky', 'error': 'error 529'}])
-        self.assertEqual(set(json.load(open(ccd.USAGE))), {'flaky'})  # a passing server error is not a refusal
+        d = json.load(open(ccd.USAGE))
+        self.assertEqual(set(d) - {ccd.REFUSALS}, {'flaky'})  # a passing server error is not a refusal
+        self.assertEqual(set(d[ccd.REFUSALS]), {'dead', 'off'})  # kept apart: a start may skip checking them (1.13.0)
 
     def test_a_move_never_goes_by_kept_figures(self):  # review finding 4: no internet = no move, as before
         ccd.remember([{'key': 'b', 'five': 0.0, 'week': .1, 'org': 'o'}], now=NOW - 5 * 24 * H)

@@ -376,10 +376,11 @@ class MayAsk(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
 
-    def start_asks(self, interactive=True, env=None):
+    def start_asks(self, interactive=True, env=None, agent=False):
         asked = []
         with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts()), \
              mock.patch.object(ccd, 'interactive', return_value=interactive), \
+             mock.patch.object(ccd, 'by_an_agent', return_value=agent), \
              mock.patch.object(ccd, 'ping', side_effect=answers()[1]), mock.patch.object(ccd, 'auto_on', return_value=False), \
              mock.patch.object(ccd, 'note_pick'), mock.patch.object(ccd.os, 'execve'), \
              mock.patch.object(sys, 'argv', ['ccd']), mock.patch.dict(os.environ, env or {}), redirect_stderr(io.StringIO()):
@@ -400,6 +401,9 @@ class MayAsk(unittest.TestCase):
     def test_a_script_never_does(self):
         self.assertEqual(self.start_asks(env={'CCD_SKIP': ''}), [False])
 
+    def test_an_agent_at_a_terminal_it_made_never_does(self):  # script or tmux: a terminal, but not him (12 Dec 2026)
+        self.assertEqual(self.start_asks(agent=True), [False])
+
     def test_a_move_never_does(self):
         asked = []
         with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts('team', 'x')), \
@@ -407,6 +411,225 @@ class MayAsk(unittest.TestCase):
              mock.patch.object(ccd, 'note_pick'):
             ccd.room_elsewhere('team')
         self.assertEqual(asked, [False])
+
+
+def refusing(**how):
+    """A stand-in for ping where some accounts refuse: 'revoked', or 'off' (Claude Code off for its organisation)."""
+    asked, ok = answers()
+
+    def ping(a):
+        if how.get(a['key']) == 'revoked':
+            asked.append(a['key'])
+            a.update(error=ccd.REVOKED, asked_at=time.time())
+            return a
+        if how.get(a['key']) == 'off':
+            asked.append(a['key'])
+            a.update(error='its organisation has switched Claude Code off', off=True, org='org-off', asked_at=time.time())
+            return a
+        return ok(a)
+    return asked, ping
+
+
+class Refusals(Base):
+    """12 Dec 2026, his "fix this" (an account whose login stopped working was checked at every start until removed:
+    with the cache, that one check was the whole start's wait). A refusal is kept for a day, for that same login."""
+
+    def keep_refusal(self, key, age, token=None, **f):
+        d = ccd.read_usage()
+        d.setdefault(ccd.REFUSALS, {})[key] = dict(dict(why=ccd.REVOKED, off=False, org=None, at=time.time() - age,
+                                                       login=ccd.login_id(token or 'tok-' + key)), **f)
+        ccd.write_usage(d)
+
+    def test_a_refused_account_is_not_checked_again_at_the_next_start(self):
+        asked, ping = refusing(b='revoked')
+        start([], accts(), ping)
+        self.assertEqual(sorted(asked), ['a', 'b'])
+        del asked[:]
+        who, _, later = start([], accts(), ping)
+        self.assertEqual(asked, [])  # neither: a's figures and b's refusal both from the cache
+        self.assertEqual(who, 'a')
+        b = next(x for x in later if x['key'] == 'b')
+        self.assertEqual((b['error'], bool(b.get('cached'))), (ccd.REVOKED, True))  # handed to the background check
+        # (which asks it once its refusal is REFRESH_AFTER seconds old, like any figure from the cache)
+
+    def test_a_day_later_it_is_checked_again(self):
+        self.keep('a', 30)
+        self.keep_refusal('b', 25 * H)
+        asked, ping = refusing(b='revoked')
+        start([], accts(), ping)
+        self.assertEqual(asked, ['b'])
+
+    def test_a_new_login_is_checked_at_once(self):  # signed in again: the refusal was for the login before
+        self.keep('a', 30)
+        self.keep_refusal('b', 60, token='tok-the-old-one')
+        asked, ping = answers()
+        start([], accts(), ping)
+        self.assertEqual(asked, ['b'])
+
+    def test_claude_code_off_keeps_its_organisation(self):  # (the login of that organisation is left out with it)
+        self.keep('a', 30)
+        self.keep_refusal('b', 60, why='its organisation has switched Claude Code off', off=True, org='org-off')
+        got = [dict(x) for x in accts()]
+        todo = ccd.cached(got)
+        self.assertEqual(todo, [])
+        self.assertEqual((got[1].get('off'), got[1].get('org')), (True, 'org-off'))
+
+    def test_an_answer_after_the_refusal_wins_and_an_older_refusal_never_does(self):
+        now = time.time()
+        ccd.remember([{'key': 'b', 'token': 'tok-b', 'error': ccd.REVOKED, 'asked_at': now - 50}])
+        ccd.remember([{'key': 'b', 'token': 'tok-b', 'five': .1, 'week': .2, 'asked_at': now - 40}])
+        d = ccd.read_usage()
+        self.assertIn('b', d)
+        self.assertNotIn(ccd.REFUSALS, d)
+        ccd.remember([{'key': 'b', 'token': 'tok-b', 'error': ccd.REVOKED, 'asked_at': now - 45}])  # came back late
+        self.assertIn('b', ccd.read_usage())
+
+    def test_a_refused_account_never_comes_back_offline(self):
+        ccd.remember([{'key': 'b', 'token': 'tok-b', 'five': .1, 'week': .2, 'asked_at': time.time() - 60}])
+        ccd.remember([{'key': 'b', 'token': 'tok-b', 'error': ccd.REVOKED}])
+        b = ccd.recall([{'key': 'a', 'error': ccd.NO_ANSWER}, {'key': 'b', 'error': ccd.NO_ANSWER}])[1]
+        self.assertNotIn('five', b)
+
+    def test_offline_figures_an_older_ccd_wrote_from_before_a_refusal_never_come_back(self):
+        now = time.time()
+        d = {'b': dict(five=.1, week=.2, five_reset=0, week_reset=now + H, blocked=False, org='o', at=now - 100),
+             ccd.REFUSALS: {'b': dict(why=ccd.REVOKED, off=False, org=None, at=now - 50, login=ccd.login_id('tok-b'))}}
+        ccd.write_usage(d)  # (a 1.12 watcher wrote b's figures from a check that began before the refusal)
+        b = ccd.recall([{'key': 'a', 'error': ccd.NO_ANSWER}, {'key': 'b', 'error': ccd.NO_ANSWER}])[1]
+        self.assertNotIn('five', b)
+
+    def test_removing_the_account_drops_its_refusal(self):
+        self.keep_refusal('b', 60)
+        ccd.forget('b')
+        self.assertNotIn(ccd.REFUSALS, ccd.read_usage())
+
+    def test_the_refusal_is_kept_under_a_name_no_account_can_have(self):  # (older ccds read only account names)
+        self.assertIsNone(ccd.re.fullmatch(r'[a-z0-9_-]+', ccd.REFUSALS))
+
+    def test_the_login_itself_is_never_kept(self):
+        ccd.remember([{'key': 'b', 'token': TOKEN, 'error': ccd.REVOKED}])
+        with open(ccd.USAGE) as f:
+            raw = f.read()
+        self.assertNotIn(TOKEN, raw)
+        self.assertNotIn(TOKEN[13:40], raw)
+
+
+class HelperSaysNoneOrRefuses(HelperDown):
+    """12 Dec 2026, his "fix this": a helper that holds none of the logins said so only by printing nothing, which ccd
+    must read as "doesn't know get-many" and ask one account at a time; and a store that refuses this Mac (its link was
+    ended) still let ccd use the Keychain's copies."""
+
+    def asked(self, log):
+        with open(log) as f:
+            return sorted(f.read().split())
+
+    def test_none_said_out_loud_is_not_asked_again_per_account(self):
+        prog, log = self.helper('[ "$1" = get-many ] && { echo "a -"; echo "b -"; exit 0; }\nexit 2')
+        got, _ = self.run_accounts(prog)
+        self.assertEqual(self.asked(log), ['get-many'])
+        self.assertEqual([a['key'] for a in got], ['a'])  # the Keychain (its file stand-in) is still asked
+
+    def test_some_and_none(self):
+        prog, log = self.helper('[ "$1" = get-many ] && { echo "a %s"; echo "b -"; exit 0; }\nexit 2' % TOKEN)
+        got, _ = self.run_accounts(prog)
+        self.assertEqual(self.asked(log), ['get-many'])
+        self.assertEqual([a['key'] for a in got], ['a'])
+
+    def test_printing_nothing_still_asks_one_account_at_a_time(self):  # a helper that doesn't know get-many
+        prog, log = self.helper('[ "$1" = get-many ] && exit 0\nexit 1')
+        self.run_accounts(prog)
+        self.assertEqual(self.asked(log), ['get', 'get', 'get-many'])
+
+    def test_a_refusal_uses_no_login_from_anywhere(self):
+        prog, log = self.helper('[ "$1" = get-many ] && { echo "ccd-token-x: refused this Mac" >&2; exit 77; }\nexit 2')
+        got, err = self.run_accounts(prog)
+        self.assertEqual(self.asked(log), ['get-many'])  # not eight refusals more
+        self.assertEqual(got, [])  # a is in the Keychain (stand-in): not used
+        self.assertTrue(ccd.HELPER_REFUSED)
+        self.assertIn('refused this Mac; your added accounts are not used on this Mac', err)
+
+    def test_a_refusal_one_account_at_a_time_is_the_same(self):
+        prog, log = self.helper('[ "$1" = get ] && { echo "ccd-token-x: refused this Mac" >&2; exit 77; }\nexit 2')
+        got, _ = self.run_accounts(prog)
+        self.assertEqual(got, [])
+
+    def test_the_next_ask_starts_clean(self):  # the watcher asks again later: a Mac linked again works again
+        prog, _ = self.helper('[ "$1" = get-many ] && exit 77\nexit 2')
+        self.run_accounts(prog)
+        prog, _ = self.helper('[ "$1" = get-many ] && { echo "a %s"; exit 0; }\nexit 2' % TOKEN)
+        got, _ = self.run_accounts(prog)
+        self.assertFalse(ccd.HELPER_REFUSED)
+        self.assertEqual([a['key'] for a in got], ['a'])
+
+
+class Agents(unittest.TestCase):
+    """12 Dec 2026: an agent starting ccd in a terminal it made (script, tmux) was taken for him, so a helper could put
+    a fingerprint prompt on his screen that nobody asked for."""
+
+    HIS = ['/bin/zsh', '/usr/bin/login']  # (the walk ends at login: the system runs it)
+    AGENT = ['/bin/zsh', '/Users/x/.local/share/claude/versions/2.1.346', '/bin/zsh']
+
+    def agent(self, parents, env=None, clients=None, marks=None):
+        """parents: the programs above ccd; clients: in tmux, {client pid: the programs above that client}."""
+        clean = {k: v for k, v in os.environ.items() if k not in ccd.AGENT_MARKS + ('TMUX', 'TMUX_PANE')}
+        clean.update(env or {})
+        up = lambda pid=None: parents if pid is None else clients[pid]
+        with mock.patch.object(ccd, 'parents', side_effect=up), mock.patch.dict(os.environ, clean, clear=True), \
+             mock.patch.object(ccd, 'tmux_clients', return_value=None if clients is None else list(clients)), \
+             mock.patch.object(ccd, 'carries_marks', side_effect=lambda pid: pid in (marks or ())):
+            return ccd.by_an_agent()
+
+    def test_his_terminal_is_him(self):
+        self.assertFalse(self.agent(self.HIS))
+
+    def test_claude_code_marks_what_it_runs(self):
+        self.assertTrue(self.agent(self.HIS, env={'CLAUDECODE': '1'}))
+
+    TM = {'TMUX': '/private/tmp/tmux-501/default,123,0', 'TMUX_PANE': '%3'}
+    IN_TMUX = ['/opt/homebrew/bin/tmux']  # a pane's programs hang off the tmux server
+
+    def test_in_tmux_it_is_whoever_is_attached(self):  # review 12 Dec 2026: the marks there are the server's
+        self.assertFalse(self.agent(self.IN_TMUX, env=self.TM, clients={7: ['/opt/homebrew/bin/tmux'] + self.HIS}))
+        self.assertFalse(self.agent(self.IN_TMUX, env=dict(self.TM, CLAUDECODE='1'),  # a server an agent started
+                                    clients={7: ['/opt/homebrew/bin/tmux'] + self.HIS}))
+        self.assertTrue(self.agent(self.IN_TMUX, env=self.TM, clients={8: ['/opt/homebrew/bin/tmux'] + self.AGENT}))
+        self.assertTrue(self.agent(self.IN_TMUX, env=self.TM, clients={7: ['/opt/homebrew/bin/tmux'] + self.HIS,
+                                                                       8: ['/opt/homebrew/bin/tmux'] + self.AGENT}))
+
+    def test_in_tmux_an_agents_terminal_with_no_agent_above_it_shows_its_marks(self):  # (started in the background)
+        self.assertTrue(self.agent(self.IN_TMUX, env=self.TM, clients={9: ['/opt/homebrew/bin/tmux']}, marks={9}))
+
+    def test_a_programs_marks_are_read_from_the_system(self):  # (macOS hides the environment of its own programs,
+        nap = [sys.executable, '-c', 'import time; time.sleep(5)']  # /bin/sleep's say; tmux's and Python's it shows)
+        p = ccd.subprocess.Popen(nap, env={'CLAUDECODE': '1', 'PATH': '/bin'})
+        q = ccd.subprocess.Popen(nap, env={'PATH': '/bin', 'NOT_A_MARK': 'CLAUDECODE=1'})
+        try:
+            self.assertEqual((ccd.carries_marks(p.pid), ccd.carries_marks(q.pid)), (True, False))
+        finally:
+            p.kill(), q.kill(), p.wait(), q.wait()
+
+    def test_a_tmux_session_nobody_is_attached_to_has_nobody_to_ask(self):  # an agent's `tmux new -d`, send-keys
+        self.assertTrue(self.agent(self.IN_TMUX, env=self.TM, clients={}))
+
+    def test_when_tmux_cant_say_the_marks_and_parents_decide(self):
+        self.assertFalse(self.agent(self.IN_TMUX, env=self.TM))
+        self.assertTrue(self.agent(self.IN_TMUX, env=dict(self.TM, CLAUDECODE='1')))
+
+    def test_an_agent_among_the_programs_that_started_ccd(self):
+        self.assertTrue(self.agent(['/usr/bin/script', '/bin/zsh', '/Users/x/.local/share/claude/versions/2.1.346']))
+        self.assertTrue(self.agent(['/bin/zsh', '/Users/x/.codex/packages/standalone/current/bin/codex']))
+        self.assertTrue(self.agent(['/bin/bash', '/Users/x/.local/bin/agy']))
+
+    def test_the_walk_reads_this_process_family(self):  # two steps up, so a wrong parent field can't pass
+        code = ('import importlib.machinery as m, importlib.util as u, sys; l = m.SourceFileLoader("ccd", %r); '
+                's = u.spec_from_loader("ccd", l); c = u.module_from_spec(s); l.exec_module(c); '
+                'print("\\n".join(c.parents()))' % os.path.realpath(ccd.__file__))
+        r = ccd.subprocess.run(['/bin/zsh', '-c', '"$0" -I -c "$1"; true', sys.executable, code],
+                               capture_output=True, text=True)
+        got = r.stdout.split('\n')
+        self.assertEqual(got[0], '/bin/zsh', r.stderr)  # its parent: the shell (`; true` keeps it from exec-ing)
+        self.assertEqual(got[1], ccd.parents(os.getpid())[0])  # its grandparent: this test
+        self.assertEqual(got[2:4], ccd.parents()[:2])  # and on up, the same programs as from here
 
 
 if __name__ == '__main__':
