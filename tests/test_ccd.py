@@ -1355,18 +1355,26 @@ class Watching(unittest.TestCase):
         move, sent, count = self.rig(looks=int(ccd.RETRY / ccd.WATCH_EVERY) + 20, room=lambda n: next(answers))
         self.assertEqual((count['room'], sent), (2, [(4242, signal.SIGTERM)]))
 
-    def test_when_logins_could_not_be_had_it_looks_again_in_30_seconds_not_5_minutes(self):
-        answers = iter([None, self.ULTRA])
+    def test_when_nothing_answered_it_looks_again_in_about_30_seconds_then_less_often(self):
+        answers = iter([None, None, self.ULTRA])
 
         def room(n):
             r = next(answers)
-            ccd.LOGINS_MISSING = r is None  # the first look: Nitro didn't answer, so no account came with a login
+            ccd.LOOK_PASSING = r is None  # Wi-Fi gone, or the login helper's server down: nothing answered
             return r
         try:
-            move, sent, count = self.rig(looks=int(ccd.QUICK_RETRY / ccd.WATCH_EVERY) + 5, room=room)
+            with mock.patch.object(ccd.random, 'uniform', return_value=0):
+                move, sent, count = self.rig(looks=int((30 + 60) / ccd.WATCH_EVERY) + 5, room=room)
         finally:
-            ccd.LOGINS_MISSING = False
-        self.assertEqual((count['room'], sent), (2, [(4242, signal.SIGTERM)]))
+            ccd.LOOK_PASSING = False
+        self.assertEqual((count['room'], sent), (3, [(4242, signal.SIGTERM)]))  # looks at 0 s, 30 s, 90 s
+
+    def test_when_accounts_answered_full_it_waits_the_usual_5_minutes(self):
+        def room(n):
+            ccd.LOOK_PASSING = False
+            return None
+        move, sent, count = self.rig(looks=int(ccd.RETRY / ccd.WATCH_EVERY) - 10, room=room)
+        self.assertEqual((count['room'], move), (1, {}))
 
     def test_a_chat_that_carried_on_by_itself_while_the_accounts_were_checked_is_not_closed(self):
         move, sent, count = self.rig(chat_after=False)
