@@ -14,6 +14,8 @@ ccd does three main things:
 2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd spreads your chats over them, with more going to the accounts whose weekly limit resets sooner, so usage that would otherwise expire unused gets used (see below). Want one account used most, like your own? You can make it your primary with `ccd primary <name>` (optional; without one, nothing changes): most chats go to it, and the others take the rest and take over when it's full.
 3. **When one account runs out, ccd moves your chat to another one by itself.** You don't start a new chat. Claude still has the whole conversation, in the same window.
 
+Your logins stay private: a chat gets its account's login through a private pipe, not its environment, so other programs on your Mac can't read it while the chat runs (since 1.10.0; `"login_pipe": false` in `~/.config/ccd/config.json` puts it back in the environment).
+
 It also gives you a bunch of customisations, listed below.
 
 | Type | What it does |

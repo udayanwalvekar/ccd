@@ -85,6 +85,17 @@ def picked(call):
     return call.args[2].get('CCD_ACCOUNT')
 
 
+def as_claude_sees(env):
+    """The environment claude starts with, with the login it reads from ccd's pipe (1.10.0) put back under
+    CLAUDE_CODE_OAUTH_TOKEN, so a test can say which login a chat got. Reads, so empties, the pipe: once per start."""
+    env = dict(env)
+    fd = env.pop('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', None)
+    if fd is not None:
+        assert 'CLAUDE_CODE_OAUTH_TOKEN' not in env, 'a login in the environment AND on the pipe'
+        env['CLAUDE_CODE_OAUTH_TOKEN'] = os.read(int(fd), 4096).decode()
+    return env
+
+
 class ScriptSkip(unittest.TestCase):
     """CCD_SKIP: a script retrying a call that stopped at a limit never lands on an account it already tried."""
     MIX = [acct('team100', 100, five=0.05), acct('a200', 200, five=0.70), acct('b200', 200, five=0.10, week=0.30)]
@@ -225,10 +236,49 @@ class Launch(unittest.TestCase):
 
     def test_backup_gets_its_token_main_gets_keychain(self):
         call, _, _ = run(['200'], [acct('a200', 200)])
-        self.assertEqual(call.args[2]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
+        self.assertEqual(as_claude_sees(call.args[2])['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
         with mock.patch.dict(os.environ, {'CLAUDE_CODE_OAUTH_TOKEN': 'from-zshrc'}):
             call, _, _ = run(['200'], [acct('main', 200)])
         self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', call.args[2])
+        self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', call.args[2])
+
+    def test_the_login_goes_on_a_private_pipe_not_in_the_environment(self):
+        call, _, _ = run(['200'], [acct('a200', 200)])
+        env = call.args[2]
+        self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', env)  # ps eww would show it to any program on the Mac
+        fd = int(env['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'])
+        self.assertTrue(os.get_inheritable(fd))  # it must survive the exec into claude
+        self.assertEqual(os.read(fd, 4096), b'tok-a200')
+        self.assertEqual(os.read(fd, 4096), b'')  # the login, nothing after it: the write end is closed
+        os.close(fd)
+
+    def test_the_pipe_never_lands_on_stdin_stdout_or_stderr(self):
+        saved = os.dup(0)
+        try:
+            os.close(0)  # a script that started ccd with stdin closed: os.pipe() would hand back 0
+            env, fd = ccd.by_pipe({'CLAUDE_CODE_OAUTH_TOKEN': 'tok-x'})
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+        self.assertGreaterEqual(fd, 3)
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'], str(fd))
+        self.assertTrue(os.get_inheritable(fd))
+        self.assertEqual(os.read(fd, 4096), b'tok-x')
+        os.close(fd)
+
+    def test_login_pipe_false_hands_the_login_over_as_before(self):
+        with mock.patch.object(ccd, 'settings', return_value={'login_pipe': False}):
+            call, _, _ = run(['200'], [acct('a200', 200)])
+        self.assertEqual(call.args[2]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
+        self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', call.args[2])
+
+    def test_a_descriptor_ccd_was_started_with_never_reaches_claude(self):
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR': '0'}):  # would read the terminal
+            call, _, _ = run(['200'], [acct('main', 200)])
+            self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', call.args[2])
+            call, _, _ = run(['200'], [acct('a200', 200)])
+            self.assertNotEqual(call.args[2]['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'], '0')
+            self.assertEqual(as_claude_sees(call.args[2])['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
 
 
 def row(key, five=0.0, week=0.0, blocked=False, org=None, label=None):
@@ -244,7 +294,7 @@ class ChooseByHand(unittest.TestCase):
         menu = FakeMenu(lambda rws: next(r for r in rws if r['key'] == 'a200'))
         call, code, err = run(['--pick'], self.MIX, menu)
         self.assertEqual(picked(call), 'a200')  # plain ccd would have started team100
-        self.assertEqual(call.args[2]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
+        self.assertEqual(as_claude_sees(call.args[2])['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-a200')
         self.assertIn('using a200', err)
         self.assertEqual(menu.closed, 1)
 
@@ -699,7 +749,7 @@ class CarryOn(unittest.TestCase):
         call, code, err, cd = carry([], [a_chat('chat-1'), a_chat('chat-2', cwd='/work/film')], menu)
         self.assertEqual(words(call)[:3], ['--dangerously-skip-permissions', '--resume', 'chat-2'])
         self.assertEqual(picked(call), 'ultra')
-        self.assertEqual(call.args[2]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-ultra')
+        self.assertEqual(as_claude_sees(call.args[2])['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-ultra')
         cd.assert_called_once_with('/work/film')
         self.assertEqual(menu.closed, 1)
 
@@ -1374,11 +1424,15 @@ class Behind(unittest.TestCase):
 
         class Child:
             def __init__(self, words, env=None, close_fds=True):
-                starts.append((words, env))
+                fd = (env or {}).get('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')
+                if fd is not None:
+                    pipes.append(int(fd))
+                starts.append((words, as_claude_sees(env or {})))
                 self.kept_handles = not close_fds
                 self.pid, self.returncode = 5000 + len(starts), None
                 children.append(self)
         children = self.children = []
+        pipes = self.pipes = []
 
         def fake_watch(pid, account, want, move, stop, stopped_on=None):
             avoided.append(set(stopped_on or ()))
@@ -1420,6 +1474,15 @@ class Behind(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual([w for w, _ in starts], [[ccd.CLAUDE, '--dangerously-skip-permissions']])
         self.assertEqual(starts[0][1]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-team')
+
+    def test_each_start_gets_its_login_on_a_pipe_that_ccd_closes_once_claude_has_it(self):
+        to = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}
+        _, starts, _, _ = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team'}, None])
+        self.assertEqual([e['CLAUDE_CODE_OAUTH_TOKEN'] for _, e in starts], ['tok-team', 'tok-ultra'])
+        self.assertEqual(len(self.pipes), 2)
+        for fd in self.pipes:  # ccd's own copy of each read end is gone (claude keeps its own)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_a_moved_chat_is_reopened_whole_on_the_new_account(self):
         to = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}
