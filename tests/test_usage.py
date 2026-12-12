@@ -35,7 +35,7 @@ def limits(org, five, week):
 
 class AccountCheck(unittest.TestCase):
     def run_check(self, login=None, added=(), answers=None, env=None, claude_json=None, delay=0.0, helper=None,
-                  helper_name=None, helper_many=False):
+                  helper_name=None, helper_many=False, helper_refuses=False):
         """login: the Claude Code login's token (None = none in the Keychain; 'expired:<tok>' = past its expiry).
         added: [(key, label, plan, token)]. answers: token -> headers. helper: key -> token held by a login helper
         (the settings then name one). Returns the JSON the drawing gets."""
@@ -61,6 +61,8 @@ class AccountCheck(unittest.TestCase):
         def security(cmd, **kw):
             if os.path.basename(cmd[0]) == 'ccd-token-test':  # the login helper: `get <key>`, the token on stdout
                 self.helper_calls.append((cmd[1:], kw.get('env')))
+                if helper_refuses:  # its store refuses this Mac (its link was ended): exit 77
+                    return subprocess.CompletedProcess(cmd, 77, '', 'ccd-token-test: refused this Mac\n')
                 if cmd[1] == 'get-many':  # `get-many <key> ...`: "<key> <token>" lines; an older helper refuses it
                     if not helper_many:
                         return subprocess.CompletedProcess(cmd, 2, '', 'usage: get|store|erase <key>\n')
@@ -152,6 +154,13 @@ class AccountCheck(unittest.TestCase):
                              answers={tok_w: limits('org-w', 0.1, 0.2), 'tok-o': limits('org-o', 0.3, 0.4)})
         self.assertEqual([r['label'] for r in got['rows']], ['Work ($200)', 'Old ($100)'])  # Old: from the Keychain
         self.assertEqual([c for c, _ in self.helper_calls], [['get-many', 'w', 'o', 'g']])
+
+    def test_a_helper_refusing_this_mac_means_no_keychain_copy_either(self):  # ccd 1.13.0
+        got = self.run_check(added=[('w', 'Work', 200, 'tok-w'), ('o', 'Old', 100, 'tok-o')], helper={},
+                             helper_refuses=True, answers={'tok-w': limits('org-w', 0.1, 0.2),
+                                                           'tok-o': limits('org-o', 0.3, 0.4)})
+        self.assertEqual(got['rows'], [])  # both are in the Keychain: not used
+        self.assertEqual([c for c, _ in self.helper_calls], [['get-many', 'w', 'o']])
 
     def test_a_login_is_never_shown_as_an_account_name(self):
         tok = 'sk-ant-oat01-' + 'w' * 30

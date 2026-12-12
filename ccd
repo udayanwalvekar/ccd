@@ -49,13 +49,16 @@ as `<helper> get|store|erase <account>`. A token goes in on stdin and comes back
 `get` exits 1 when it has none, `erase` exits 0 once it's gone. ccd asks it first and its own Keychain second; `ccd uninstall` leaves its tokens alone.
 A helper may also answer `<helper> get-many <account> <account> ...` (one ask for every account, for a helper that
 asks a server): one line `<account> <token>` per token it has, exit 0. ccd asks that first at a chat start; a helper
-that fails it or prints nothing is asked one account at a time instead, as before. A helper whose server can't answer
-right now exits 75 instead: ccd then goes straight to its Keychain, without asking per account. When he starts a chat at
-a terminal, ccd sets CCD_MAY_ASK=1 for get-many and waits up to 60 s: the helper may then ask him (a fingerprint, a
-password); never for a move behind a chat or for a script.
+that fails it or prints nothing is asked one account at a time instead, as before; `<account> -` says it has none for
+that account, so one holding none is not asked again. A helper whose server can't answer right now exits 75 instead:
+ccd then goes straight to its Keychain, without asking per account. One whose store refuses this Mac (its link was
+ended) exits 77: ccd then uses no added account's token at all, not even the Keychain's. When he starts a chat at a
+terminal, ccd sets CCD_MAY_ASK=1 for get-many and waits up to 60 s: the helper may then ask him (a fingerprint, a
+password); never for a move behind a chat, a script, or an agent (Claude Code, Codex...) running ccd in a terminal.
 With a login helper, a plain start of a chat ccd stays behind uses each account's figures from a check under 2 minutes
 old (20 s near a limit; never past a reset) instead of checking it again, and checks them again in the background once
-the chat is up; ccdm, ccdr, scripts, moves and chats started with words of their own always check.
+the chat is up; an account that refused its check (its token revoked) is not checked again at a start for a day while
+its token stays the same. ccdm, ccdr, scripts, moves and chats started with words of their own always check.
 """
 import os, sys
 
@@ -80,12 +83,12 @@ def run_named():
 if __name__ == '__main__':
     run_named()
 
-import datetime, glob, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
+import datetime, glob, hashlib, json, os, pwd, random, re, select, shutil, signal, subprocess, sys, termios, textwrap, threading
 import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.12.0'
+VERSION = '1.13.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -107,6 +110,13 @@ HELPER_WAIT = 20  # seconds a login helper may take (it may ask a server)
 HELPER_WAIT_ASK = 60  # ...when it may ask him (CCD_MAY_ASK): a finger on Touch ID can take a while
 TEMPFAIL = 75  # a helper's get-many exit for "my store can't answer right now" (EX_TEMPFAIL): don't ask per account
 HELPER_DOWN = False  # the last get-many found the helper's store unreachable (exit 75, or no answer in HELPER_WAIT)
+NOPERM = 77  # a helper's exit for "my store refuses this Mac" (EX_NOPERM: its link was ended, a lost Mac?)
+HELPER_REFUSED = False  # ...and then no added account's token comes from anywhere on this Mac, the Keychain included
+NONE_HERE = '-'  # get-many's "<account> -": it has no token for that account (so it does know get-many)
+REFUSALS = '$refused'  # usage.json: accounts that refused their check (not an account name: those are [a-z0-9_-])
+REFUSED_KEPT = 24 * 3600  # seconds a refusal is used again at a start, while the account's login stays the same
+AGENT_NAMES = {'claude', 'codex', 'agy', 'gemini', 'cursor-agent', 'opencode', 'aider'}  # programs that run agents
+AGENT_MARKS = ('CLAUDECODE', 'GEMINI_CLI', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED')  # ...and their marks
 
 
 def find_claude():
@@ -342,9 +352,19 @@ def helper_get(prog, key):
     t = r.stdout.strip()
     if r.returncode == 0 and TOKEN_RE.fullmatch(t):
         return t
-    if r.returncode != 1:
+    if r.returncode == NOPERM:
+        refused_by_helper(r)
+    elif r.returncode != 1:
         say_once('ccd: the login helper gave no token%s' % (': ' + last_line(r.stderr) if last_line(r.stderr) else ''))
     return None
+
+
+def refused_by_helper(r):
+    """The helper's store refuses this Mac (exit 77): no added account's token is used, not even one kept in the
+    Keychain (12 Dec 2026: a Mac whose link was ended, say a lost one, must not go on with copies of its own)."""
+    global HELPER_REFUSED
+    HELPER_REFUSED = True
+    say_once('ccd: %s; your added accounts are not used on this Mac' % (last_line(r.stderr) or 'the login helper refused this Mac'))
 
 
 def helper_get_many(prog, keys, ask=False):
@@ -353,8 +373,8 @@ def helper_get_many(prog, keys, ask=False):
     helper can't answer that way (fails, can't run, prints something else, or prints nothing: a helper that doesn't
     know get-many may quietly do nothing, the way git's credential helpers ignore what they don't know). None = ask
     it one account at a time. Says nothing itself: the one-at-a-time asks say what went wrong."""
-    global HELPER_DOWN
-    HELPER_DOWN = False
+    global HELPER_DOWN, HELPER_REFUSED
+    HELPER_DOWN = HELPER_REFUSED = False
     wait = HELPER_WAIT_ASK if ask else HELPER_WAIT
     try:
         # Its own process group, so that giving up on it also ends what it started (a fingerprint prompt left on
@@ -377,17 +397,25 @@ def helper_get_many(prog, keys, ask=False):
         HELPER_DOWN = True      # again, so no token comes from it this time (the Keychain is still asked)
         say_once('ccd: %s; using the Keychain' % (last_line(r.stderr) or "the login helper couldn't answer"))
         return {}
+    if r.returncode == NOPERM:  # it refuses this Mac: asking one account at a time would be refused eight times over
+        refused_by_helper(r)
+        return {}
     if r.returncode != 0:
         return None
-    got = {}
+    got, said = {}, False
     for line in r.stdout.splitlines():
         if not line.strip():
             continue
         words = line.split()
-        if len(words) != 2 or words[0] not in keys or not TOKEN_RE.fullmatch(words[1]):
+        if len(words) != 2 or words[0] not in keys:
+            return None
+        if words[1] == NONE_HERE:  # "it has none for this one", said out loud: a helper that holds none of them
+            said = True            # is not asked again one account at a time (12 Dec 2026)
+            continue
+        if not TOKEN_RE.fullmatch(words[1]):
             return None
         got[words[0]] = words[1]
-    return got or None
+    return got if got or said else None
 
 
 def store_name():
@@ -402,6 +430,8 @@ def token_get(key, many=None):
         t = many.get(key) if many is not None else helper_get(prog, key)
         if t:
             return t
+        if HELPER_REFUSED:  # its store refuses this Mac: not the Keychain's copy either
+            return None
     elif prog == '':
         say_once('ccd: %s; using the Keychain' % helper_missing())
     if file_store():
@@ -519,20 +549,44 @@ def remember(accts, now=None):
     """Keep the figures of every account that answered (never its token), so that a start with no internet, such as
     seconds after the Mac starts, still picks the account it would have picked, not the one login it can't check.
     Each answer is kept with the moment it was asked; one already kept from a later moment (another ccd, or the watcher
-    beside this chat) is never overwritten by an older one. One writer at a time (a lock file)."""
+    beside this chat) is never overwritten by an older one. One writer at a time (a lock file).
+    An account that refused its check (its login revoked, Claude Code switched off for its organisation) loses its
+    figures, so it is never brought back offline, and the refusal is kept apart (REFUSALS) with a one-way mark of the
+    login it refused, so that a start can skip checking it again while that login stays the same (cached)."""
     now = now or time.time()
     fresh = {a['key']: dict({k: a.get(k) for k in ('five', 'week', 'five_reset', 'week_reset', 'blocked', 'org')},
                             at=a.get('asked_at') or now)
              for a in accts if 'five' in a and not a.get('unchecked') and not a.get('remembered') and not a.get('cached')}
-    refused = {a['key'] for a in accts if a.get('off') or a.get('error') == REVOKED}  # never brought back offline
+    refused = {a['key']: {'why': a['error'], 'off': bool(a.get('off')), 'org': a.get('org'),
+                          'at': a.get('asked_at') or now, 'login': login_id(a.get('token'))}
+               for a in accts if (a.get('off') or a.get('error') == REVOKED) and not a.get('cached')}
     if fresh or refused:
         with usage_lock():
             d = read_usage()
-            new = {k: v for k, v in fresh.items() if not newer(d.get(k), v['at'])}
-            if new or refused & set(d):
-                d.update(new)
-                write_usage({k: v for k, v in d.items() if k not in refused})
+            no = d.get(REFUSALS) if isinstance(d.get(REFUSALS), dict) else {}
+            changed = False
+            for k, v in list(fresh.items()) + list(refused.items()):
+                if newer(d.get(k), v['at']) or newer(no.get(k), v['at']):
+                    continue
+                if k in refused:
+                    d.pop(k, None)
+                    no[k] = v
+                else:
+                    d[k] = v
+                    no.pop(k, None)
+                changed = True
+            if changed:
+                d.pop(REFUSALS, None)
+                if no:
+                    d[REFUSALS] = no
+                write_usage(d)
     return accts
+
+
+def login_id(token):
+    """A short one-way mark of a login, never the login itself: tells whether an account's login changed since it
+    was refused (a new one is checked at once)."""
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if isinstance(token, str) and token else None
 
 
 def newer(kept, at):
@@ -597,8 +651,11 @@ def recall(accts, now=None):
             continue
         d = read_usage() if d is None else d
         m = d.get(a['key'])
+        no = d.get(REFUSALS) if isinstance(d.get(REFUSALS), dict) else {}
         try:
             at = float(m['at'])
+            if newer(no.get(a['key']), at):  # it refused since (an older ccd may have written figures from before)
+                continue
             five, five_reset, week, week_reset = (float(m.get(k) or 0) for k in ('five', 'five_reset', 'week', 'week_reset'))
             if not (0 <= now - at and all(map(math.isfinite, (at, five, five_reset, week, week_reset)))):
                 continue
@@ -631,13 +688,26 @@ def cached(accts, now=None):
     organisation isn't the one its figures were read under (he signed in to another account since). Claude Code's own
     login and the added accounts of its organisation (often the same seat under two names, told apart by comparing their
     figures) come from the cache together or are all checked together, so they are compared on figures of one moment.
+    An account that refused its check (its login revoked, Claude Code off for its organisation) is taken from the cache
+    for a day while its login stays the same, instead of being checked at every start until it is removed (12 Dec 2026,
+    his "fix this"); the background check after the start still asks it.
     Returns the accounts still to check; main() decides when the cache may be used."""
     now = now or time.time()
     d = read_usage()
+    no = d.get(REFUSALS) if isinstance(d.get(REFUSALS), dict) else {}
     own_org = login_org() if any(a['key'] == 'main' for a in accts) else None
     good, todo = [], []
     for a in accts:
         m = d.get(a['key'])
+        r = no.get(a['key'])
+        try:  # it refused this same login lately: no check at the start (one would cost the whole start its wait)
+            if (isinstance(r, dict) and isinstance(r.get('why'), str) and not a.get('expired')
+                    and r.get('login') and r['login'] == login_id(a.get('token'))
+                    and 0 <= now - float(r['at']) < REFUSED_KEPT and not newer(m, float(r['at']))):
+                good.append((a, r, ('refused', float(r['at']))))
+                continue
+        except (TypeError, ValueError, KeyError):
+            pass
         try:
             at = float(m['at'])
             five, five_reset, week, week_reset = (float(m.get(k) or 0) for k in ('five', 'five_reset', 'week', 'week_reset'))
@@ -658,7 +728,13 @@ def cached(accts, now=None):
         if any(x in todo for x in group):
             todo += [x for x in good if x in group]
             good = [x for x in good if x not in group]
-    for a, m, (five, week, five_reset, week_reset, blocked, at) in good:
+    for a, m, was in good:
+        if was[0] == 'refused':
+            a.update(error=m['why'], cached=was[1])
+            if m.get('off'):
+                a.update(off=True, org=m.get('org'))
+            continue
+        five, week, five_reset, week_reset, blocked, at = was
         a.update(five=five, week=week, five_reset=five_reset, week_reset=week_reset, org=m.get('org'),
                  blocked=blocked, cached=at)
     return [a for a, _, _ in todo]
@@ -683,7 +759,10 @@ def forget(key):
     """`ccd remove`: its figures go with it (another account added later under the same name starts clean)."""
     with usage_lock():
         d = read_usage()
-        if d.pop(key, None) is not None:
+        no = d.get(REFUSALS) if isinstance(d.get(REFUSALS), dict) else {}
+        if (d.pop(key, None) is not None) | (no.pop(key, None) is not None):
+            if not no:
+                d.pop(REFUSALS, None)
             write_usage(d)
 
 
@@ -1443,6 +1522,110 @@ def interactive():
         return sys.stdin.isatty() and sys.stdout.isatty()
     except (AttributeError, ValueError):
         return False
+
+
+def parents(pid=None):
+    """The programs that started this one (or `pid` and the ones that started it), nearest first, each by its full
+    path where the system tells it (as far as this user may look: a login run by the system ends the walk). [] where
+    it can't tell. Well under 10 ms on a Mac."""
+    out, seen = [], set()
+    pid = os.getppid() if pid is None else pid
+    try:
+        if sys.platform == 'darwin':
+            import ctypes
+            lib = ctypes.CDLL('/usr/lib/libproc.dylib')
+            info, path = ctypes.create_string_buffer(136), ctypes.create_string_buffer(4096)
+            while pid > 1 and pid not in seen and len(out) < 32:
+                seen.add(pid)
+                if lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) != 136:  # 3: PROC_PIDTBSDINFO
+                    break
+                n = lib.proc_pidpath(pid, path, 4096)
+                out.append(path.raw[:n].decode(errors='replace') if n > 0
+                           else info.raw[48:64].split(b'\0')[0].decode(errors='replace'))  # (pbi_comm)
+                pid = int.from_bytes(info.raw[16:20], sys.byteorder)  # pbi_ppid
+        else:
+            while pid > 1 and pid not in seen and len(out) < 32:
+                seen.add(pid)
+                with open('/proc/%d/stat' % pid) as f:
+                    stat = f.read()
+                try:
+                    out.append(os.readlink('/proc/%d/exe' % pid))
+                except OSError:
+                    out.append(stat[stat.index('(') + 1:stat.rindex(')')])
+                pid = int(stat[stat.rindex(')') + 2:].split()[1])
+    except Exception:
+        pass
+    return out
+
+
+def an_agent_among(programs):
+    return any(os.path.basename(p).lower() in AGENT_NAMES or '/claude/versions/' in p for p in programs)
+
+
+def carries_marks(pid):
+    """The program `pid` (one of this user's) carries an agent's mark in its environment."""
+    try:
+        if sys.platform == 'darwin':
+            import ctypes
+            libc = ctypes.CDLL('/usr/lib/libc.dylib')
+            mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(0)  # CTL_KERN, KERN_PROCARGS2
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+                return False
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return False
+            raw = buf.raw[:size.value]  # argc, the program's path, padding, its words, then its environment
+            parts, i = raw[4:].split(b'\0'), 1
+            while i < len(parts) and not parts[i]:
+                i += 1
+            env = parts[i + int.from_bytes(raw[:4], sys.byteorder):]
+        else:
+            with open('/proc/%d/environ' % pid, 'rb') as f:
+                env = f.read().split(b'\0')
+        names = set()
+        for e in env:
+            if not e:
+                break
+            k, _, v = e.partition(b'=')
+            if v:
+                names.add(k.decode(errors='replace'))
+        return any(k in names for k in AGENT_MARKS)
+    except Exception:
+        return False
+
+
+def tmux_clients():
+    """The process ids of the tmux clients attached to the session ccd runs in (a person's terminal or an agent's),
+    or None when tmux can't say."""
+    sock = (os.environ.get('TMUX') or '').split(',')
+    target = os.environ.get('TMUX_PANE') or ('$' + sock[2] if len(sock) > 2 and sock[2].isdigit() else '')
+    prog = on_path('tmux') or next((p for p in ('/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux')
+                                    if os.access(p, os.X_OK)), None)
+    if not sock[0] or not target or not prog:
+        return None
+    try:
+        r = subprocess.run([prog, '-S', sock[0], 'list-clients', '-t', target, '-F', '#{client_pid}'],
+                           capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL)
+    except Exception:
+        return None
+    return [int(x) for x in r.stdout.split() if x.isdigit()] if r.returncode == 0 else None
+
+
+def by_an_agent():
+    """ccd started by an AI agent (Claude Code, Codex, Antigravity...) and not by him, even in a terminal the agent
+    made for it (script, a tmux session): Claude Code and others mark what they run (CLAUDECODE=1), and an agent is
+    among the programs that started ccd. Such a start never gets a prompt meant for him (12 Dec 2026: a fingerprint
+    prompt on his screen that no one asked for). Inside tmux neither tells: a pane has the marks of whoever started
+    the tmux server, and its programs hang off that server. There it is him when someone is attached to the session
+    and no attached terminal was started by an agent (its marks, or an agent above it); a session nobody is attached
+    to has nobody to ask (review, 12 Dec 2026)."""
+    if os.environ.get('TMUX'):
+        clients = tmux_clients()
+        if clients is not None:
+            return not clients or any(carries_marks(pid) or an_agent_among(parents(pid)) for pid in clients)
+    if any(os.environ.get(k) for k in AGENT_MARKS):
+        return True
+    return an_agent_among(parents())
 
 
 def auto_on():
@@ -3908,7 +4091,7 @@ def main():
     # stderr, which the script passes back in CCD_SKIP if this try stops at a limit too.
     script = 'CCD_SKIP' in os.environ
     skip = {k.strip() for k in (os.environ.get('CCD_SKIP') or '').split(',') if k.strip()}
-    at_keyboard = not script and interactive()  # (a bot or a script starting ccd never gets a prompt)
+    at_keyboard = not script and interactive() and not by_an_agent()  # (a bot, script or agent never gets a prompt)
     accts = [a for a in accounts(at_keyboard) if a['key'] not in skip]  # passed over before any check: no request is sent on them
     if want:
         accts = [a for a in accts if a.get('plan') == want]

@@ -86,12 +86,14 @@ helper = conf.get('token_helper').strip() if isinstance(conf.get('token_helper')
 if helper and not os.path.isabs(helper):  # by name: only from a full folder on the PATH, as ccd finds it
     helper = shutil.which('ccd-token-' + helper) if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', helper) else ''
     helper = helper if helper and os.path.isabs(helper) else ''
+refused = []  # the helper's store refuses this Mac (exit 77, ccd 1.13.0): no Keychain copy is used either
 def from_helper(key):
     if not helper: return ''
     env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
     env['CCD_HOME'] = home
     try: r = subprocess.run([helper, 'get', key], capture_output=True, text=True, timeout=12, env=env)
     except Exception: return ''
+    if r.returncode == 77: refused.append(key)
     t = r.stdout.strip()
     return t if r.returncode == 0 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}', t) else ''
 def many_from_helper(keys):  # every account in one ask (ccd 1.9.0): {key: token}, or None = ask one at a time
@@ -100,6 +102,9 @@ def many_from_helper(keys):  # every account in one ask (ccd 1.9.0): {key: token
     env['CCD_HOME'] = home
     try: r = subprocess.run([helper, 'get-many'] + list(keys), capture_output=True, text=True, timeout=12, env=env)
     except Exception: return None
+    if r.returncode == 77:
+        refused.append('*')
+        return {}
     if r.returncode != 0: return None
     got = {}
     for line in r.stdout.splitlines():
@@ -110,8 +115,8 @@ def many_from_helper(keys):  # every account in one ask (ccd 1.9.0): {key: token
     return got or None
 many = None
 def token_of(key):
-    if many is not None: return many.get(key) or security('-s', 'ccd', '-a', key)
-    return from_helper(key) or security('-s', 'ccd', '-a', key)
+    t = many.get(key) if many is not None else from_helper(key)
+    return t or ('' if refused else security('-s', 'ccd', '-a', key))
 token, pick = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), os.environ.get('CCD_ACCOUNT')
 rows, seen, listed = [], set(), []
 for a in ccd:
