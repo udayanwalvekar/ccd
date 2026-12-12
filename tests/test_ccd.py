@@ -13,6 +13,7 @@ os.environ['CCD_SELF_UPDATE'] = '0'  # never a real background update from a tes
 _loader = SourceFileLoader('ccd', os.path.join(os.path.dirname(__file__), '..', 'ccd'))
 ccd = module_from_spec(spec_from_loader('ccd', _loader))
 _loader.exec_module(ccd)  # load_module() is gone from Python 3.15
+ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
 ccd.CLAUDE = os.path.join(os.environ['CCD_HOME'], 'no-such-claude')  # never the real claude, whatever slips through
 ccd.FLAGS = ['--dangerously-skip-permissions']  # what most of these tests were written with (a setting, off by default)
 
@@ -1352,6 +1353,19 @@ class Watching(unittest.TestCase):
     def test_it_looks_again_later_and_moves_when_an_account_frees_up(self):
         answers = iter([None, self.ULTRA])
         move, sent, count = self.rig(looks=int(ccd.RETRY / ccd.WATCH_EVERY) + 20, room=lambda n: next(answers))
+        self.assertEqual((count['room'], sent), (2, [(4242, signal.SIGTERM)]))
+
+    def test_when_logins_could_not_be_had_it_looks_again_in_30_seconds_not_5_minutes(self):
+        answers = iter([None, self.ULTRA])
+
+        def room(n):
+            r = next(answers)
+            ccd.LOGINS_MISSING = r is None  # the first look: Nitro didn't answer, so no account came with a login
+            return r
+        try:
+            move, sent, count = self.rig(looks=int(ccd.QUICK_RETRY / ccd.WATCH_EVERY) + 5, room=room)
+        finally:
+            ccd.LOGINS_MISSING = False
         self.assertEqual((count['room'], sent), (2, [(4242, signal.SIGTERM)]))
 
     def test_a_chat_that_carried_on_by_itself_while_the_accounts_were_checked_is_not_closed(self):

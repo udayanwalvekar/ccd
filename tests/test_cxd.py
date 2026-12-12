@@ -14,6 +14,7 @@ os.environ.pop('CCD_DRY_RUN', None)
 _loader = SourceFileLoader('ccd', os.path.join(os.path.dirname(__file__), '..', 'ccd'))
 ccd = module_from_spec(spec_from_loader('ccd', _loader))
 _loader.exec_module(ccd)
+ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
 ccd.CLAUDE = ccd.CODEX = os.path.join(os.environ['CCD_HOME'], 'no-such-program')
 ccd.CODEX_MAIN = os.path.join(os.environ['CCD_HOME'], 'codex-main')
 

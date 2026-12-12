@@ -97,7 +97,10 @@ as `<helper> get|store|erase <account>`. A token goes in on stdin and comes back
 `get` exits 1 when it has none, `erase` exits 0 once it's gone. ccd asks it first and its own Keychain second; `ccd uninstall` leaves its tokens alone.
 A helper may also answer `<helper> get-many <account> <account> ...` (one ask for every account, for a helper that
 asks a server): one line `<account> <token>` per token it has, exit 0. ccd asks that first at a chat start; a helper
-that fails it or prints nothing is asked one account at a time instead, as before.
+that fails it or prints nothing is asked one account at a time instead, as before. A helper whose server can't answer
+right now exits 75 instead: ccd then goes straight to its Keychain, without asking per account.
+A plain start uses each account's figures from a check less than 2 minutes old (any ccd on the Mac) instead of checking
+it again, and checks those again in the background once the chat is up; ccdm, ccdr and a move always check.
 """
 import os, sys
 
@@ -127,7 +130,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.10.0'
+VERSION = '1.11.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -146,6 +149,7 @@ TOKEN_RE = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}')
 ADDON_WORD = re.compile(r'[a-z][a-z0-9-]*')  # a word that can name an add-on: ccd <word> runs ccd-<word>
 HELPER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')  # a login helper's name: "token_helper": "1password" etc.
 HELPER_WAIT = 20  # seconds a login helper may take (it may ask a server)
+TEMPFAIL = 75  # a helper's get-many exit for "my store can't answer right now" (EX_TEMPFAIL): don't ask per account
 
 
 def find_claude():
@@ -394,6 +398,9 @@ def helper_get_many(prog, keys):
                            env=addon_env())
     except Exception:
         return None
+    if r.returncode == TEMPFAIL:  # its store can't answer right now: asking one account at a time would only wait
+        say_once('ccd: %s; using the Keychain' % (last_line(r.stderr) or "the login helper couldn't answer"))
+        return {}               # again, so no token comes from it this time (the Keychain is still asked)
     if r.returncode != 0:
         return None
     got = {}
@@ -536,7 +543,7 @@ def remember(accts, now=None):
     seconds after the Mac starts, still picks the account it would have picked, not the one login it can't check."""
     now = now or time.time()
     fresh = {a['key']: dict({k: a.get(k) for k in ('five', 'week', 'five_reset', 'week_reset', 'blocked', 'org')}, at=now)
-             for a in accts if 'five' in a and not a.get('unchecked') and not a.get('remembered')}
+             for a in accts if 'five' in a and not a.get('unchecked') and not a.get('remembered') and not a.get('cached')}
     refused = {a['key'] for a in accts if a.get('off') or a.get('error') == REVOKED}  # never brought back offline
     if fresh or refused:
         d = read_usage()
@@ -593,6 +600,45 @@ def recall(accts, now=None):
         a.update(five=five, week=week, five_reset=five_reset, week_reset=week_reset, org=m.get('org'),
                  blocked=blocked, remembered=at)
     return accts
+
+
+FRESH = 120  # seconds an account's figures from a check are used again at a plain start, instead of checking it again
+
+
+def cached(accts, now=None):
+    """A plain start uses each account's figures from a check less than FRESH seconds ago (any ccd on this Mac, kept in
+    usage.json), so a start that finds them all fresh checks nothing: about a second less (12 Dec 2026, his ask: "why
+    don't we do caching of usage data to have faster responses?"). Returns the accounts still to check. ccdm, ccdr
+    and a move always check: he is choosing, or a chat has just stopped at a limit."""
+    now = now or time.time()
+    d = read_usage()
+    todo = []
+    for a in accts:
+        m = d.get(a['key'])
+        try:
+            at = float(m['at'])
+            five, five_reset, week, week_reset = (float(m.get(k) or 0) for k in ('five', 'five_reset', 'week', 'week_reset'))
+            ok = (0 <= now - at < FRESH and not a.get('expired')
+                  and all(map(math.isfinite, (at, five, five_reset, week, week_reset))))
+        except (TypeError, ValueError, KeyError):
+            ok = False
+        if ok:
+            a.update(five=five, week=week, five_reset=five_reset, week_reset=week_reset, org=m.get('org'),
+                     blocked=bool(m.get('blocked')), cached=at)
+        else:
+            todo.append(a)
+    return todo
+
+
+def refresh_later(accts):
+    """Check again, in the background, the accounts a start took from the cache, so the next start finds fresh
+    figures. Only where ccd stays behind the chat (a process that lives on)."""
+    again = [{k: a[k] for k in ('key', 'label', 'token', 'plan', 'expired') if k in a} for a in accts if a.get('cached')]
+    if again:
+        def run():
+            with ThreadPoolExecutor(len(again)) as pool:
+                remember(list(pool.map(ping, again)))
+        threading.Thread(target=run, daemon=True).start()
 
 
 def forget(key):
@@ -667,10 +713,15 @@ def accounts():
             got = list(pool.map(lambda a: token_get(a[0], many), mine))
     else:
         got = [token_get(key) for key, _, _ in mine]
+    global LOGINS_MISSING
+    LOGINS_MISSING = not all(got)
     for (key, label, plan), t in zip(mine, got):
         if t:
             out.append({'key': key, 'label': named(label, plan), 'token': t, 'plan': plan})
     return out
+
+
+LOGINS_MISSING = False  # the last accounts() got no token for some added account (its helper or Keychain failed)
 
 
 def room(a):
@@ -1341,6 +1392,7 @@ def carry_words(chat, extra):
 WATCH_EVERY = 3  # seconds between looks at the chat
 WATCH_TAIL = 1 << 18  # bytes of the chat file read at each look that finds it changed
 RETRY = 300  # seconds between account checks while no account has room
+QUICK_RETRY = 30  # ...while some account's login couldn't be had (its helper's server didn't answer): 12 Dec 2026
 AVOID = 3600  # seconds a chat keeps away from an account it stopped on (one model's limit hides in the figures)
 MIN_ROOM = 0.05  # an account this close to full is not worth a move: each move re-reads the whole chat at full price
 CPU_BUSY = 5.0  # percent of one processor: above it, a background command of the chat counts as working
@@ -1480,8 +1532,8 @@ def watch(pid, account, want, move, stop, stopped_on=None):
                 continue
             avoid = {k for k, at in (stopped_on or {}).items() if time.time() - at < AVOID}
             to = room_elsewhere(account, want, avoid)
-            if to is None:  # nowhere to take it: it stays exactly as it is; look again later
-                retry_at = time.time() + RETRY
+            if to is None:  # nowhere to take it: it stays exactly as it is; look again later (soon when it was only
+                retry_at = time.time() + (QUICK_RETRY if LOGINS_MISSING else RETRY)  # that logins couldn't be had)
                 continue
             again, fresh = window_of(pid), read_chat(path, any_kind=True, tail=WATCH_TAIL)
             if not (again and again['sessionId'] == sid and again.get('status') != 'busy' and fresh and fresh['limited']
@@ -3817,7 +3869,9 @@ def main():
     try:
         pool = ThreadPoolExecutor(len(accts) or 1)
         try:
-            accts = with_memory(list(pool.map(ping, accts)))
+            todo = accts if (manual or carry) else cached(accts)
+            checked = dict(zip(map(id, todo), pool.map(ping, todo)))
+            accts = with_memory([checked.get(id(a), a) for a in accts])
         finally:
             pool.shutdown(wait=not menu, cancel_futures=True)  # with the list up, Ctrl-C must not wait for slow checks
         checking = False
@@ -3901,6 +3955,7 @@ def main():
     # lose (a bot or script that starts claude with its own tools and safety settings): reopening only knows the
     # chat, not those words, so such a chat is started the plain way and left alone.
     if auto_on() and not own_words:
+        refresh_later(accts)
         sys.exit(supervise(args, env, env.get('CCD_ACCOUNT', 'main'), want))
     env, _ = by_pipe(env)
     os.execve(CLAUDE, [CLAUDE] + flags_for(args) + args, env)
