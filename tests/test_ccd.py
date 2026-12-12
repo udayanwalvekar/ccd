@@ -13,6 +13,7 @@ os.environ['CCD_SELF_UPDATE'] = '0'  # never a real background update from a tes
 _loader = SourceFileLoader('ccd', os.path.join(os.path.dirname(__file__), '..', 'ccd'))
 ccd = module_from_spec(spec_from_loader('ccd', _loader))
 _loader.exec_module(ccd)  # load_module() is gone from Python 3.15
+ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
 ccd.CLAUDE = os.path.join(os.environ['CCD_HOME'], 'no-such-claude')  # never the real claude, whatever slips through
 ccd.FLAGS = ['--dangerously-skip-permissions']  # what most of these tests were written with (a setting, off by default)
 
@@ -1353,6 +1354,27 @@ class Watching(unittest.TestCase):
         answers = iter([None, self.ULTRA])
         move, sent, count = self.rig(looks=int(ccd.RETRY / ccd.WATCH_EVERY) + 20, room=lambda n: next(answers))
         self.assertEqual((count['room'], sent), (2, [(4242, signal.SIGTERM)]))
+
+    def test_when_nothing_answered_it_looks_again_in_about_30_seconds_then_less_often(self):
+        answers = iter([None, None, self.ULTRA])
+
+        def room(n):
+            r = next(answers)
+            ccd.LOOK_PASSING = r is None  # Wi-Fi gone, or the login helper's server down: nothing answered
+            return r
+        try:
+            with mock.patch.object(ccd.random, 'uniform', return_value=0):
+                move, sent, count = self.rig(looks=int((30 + 60) / ccd.WATCH_EVERY) + 5, room=room)
+        finally:
+            ccd.LOOK_PASSING = False
+        self.assertEqual((count['room'], sent), (3, [(4242, signal.SIGTERM)]))  # looks at 0 s, 30 s, 90 s
+
+    def test_when_accounts_answered_full_it_waits_the_usual_5_minutes(self):
+        def room(n):
+            ccd.LOOK_PASSING = False
+            return None
+        move, sent, count = self.rig(looks=int(ccd.RETRY / ccd.WATCH_EVERY) - 10, room=room)
+        self.assertEqual((count['room'], move), (1, {}))
 
     def test_a_chat_that_carried_on_by_itself_while_the_accounts_were_checked_is_not_closed(self):
         move, sent, count = self.rig(chat_after=False)

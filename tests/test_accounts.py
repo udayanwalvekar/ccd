@@ -15,6 +15,7 @@ os.environ['CCD_SELF_UPDATE'] = '0'  # never a real background update from a tes
 _loader = SourceFileLoader('ccd_accounts', os.path.join(os.path.dirname(__file__), '..', 'ccd'))
 ccd = module_from_spec(spec_from_loader('ccd_accounts', _loader))
 _loader.exec_module(ccd)
+ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
 ccd.CLAUDE = os.path.join(SANDBOX, 'no-such-claude')  # a test that slips through to starting claude fails, never runs it
 
 TOKEN = 'sk-ant-oat01-' + 'Ab3_-' * 20

@@ -15,6 +15,7 @@ PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'ccd')
 _loader = SourceFileLoader('ccd', PROGRAM)
 ccd = module_from_spec(spec_from_loader('ccd', _loader))
 _loader.exec_module(ccd)
+ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
 ccd.CLAUDE = os.path.join(os.environ['CCD_HOME'], 'no-such-claude')
 
 TOK_A = 'sk-ant-oat01-' + 'a' * 40
