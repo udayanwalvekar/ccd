@@ -340,17 +340,41 @@ class MayAsk(unittest.TestCase):
             self.assertNotIn('CCD_MAY_ASK', ccd.addon_env())
             self.assertEqual(ccd.addon_env(ask=True)['CCD_MAY_ASK'], '1')
 
-    def test_get_many_that_may_ask_waits_60_seconds(self):
-        seen = {}
+    def test_get_many_that_may_ask_hears_so_and_waits_60_seconds(self):
+        d = tempfile.mkdtemp(prefix='ccd-ask-')
+        prog = os.path.join(d, 'ccd-token-x')
+        with open(prog, 'w') as f:
+            f.write('#!/bin/sh\necho "$CCD_MAY_ASK" > "%s/asked"\necho "a %s"\n' % (d, TOKEN))
+        os.chmod(prog, 0o755)
+        waits = []
+        real = ccd.subprocess.Popen.communicate
 
-        def fake_run(cmd, **kw):
-            seen.update(ask=kw['env'].get('CCD_MAY_ASK'), wait=kw['timeout'])
-            return mock.Mock(returncode=0, stdout='a %s\n' % TOKEN, stderr='')
-        with mock.patch.object(ccd.subprocess, 'run', side_effect=fake_run):
-            ccd.helper_get_many('/x/h', ['a'], ask=True)
-            self.assertEqual(seen, {'ask': '1', 'wait': 60})
-            ccd.helper_get_many('/x/h', ['a'])
-            self.assertEqual(seen, {'ask': None, 'wait': 20})
+        def communicate(p, timeout=None, **kw):
+            waits.append(timeout)
+            return real(p, timeout=timeout, **kw)
+        with mock.patch.object(ccd.subprocess.Popen, 'communicate', communicate):
+            self.assertEqual(ccd.helper_get_many(prog, ['a'], ask=True), {'a': TOKEN})
+            with open(os.path.join(d, 'asked')) as f:
+                self.assertEqual(f.read().strip(), '1')
+            ccd.helper_get_many(prog, ['a'])
+            with open(os.path.join(d, 'asked')) as f:
+                self.assertEqual(f.read().strip(), '')
+        self.assertEqual(waits, [60, 20])
+
+    def test_giving_up_ends_what_the_helper_started_too(self):  # (a fingerprint prompt never outlives the wait)
+        d = tempfile.mkdtemp(prefix='ccd-ask-')
+        prog, pidfile = os.path.join(d, 'ccd-token-x'), os.path.join(d, 'child')
+        with open(prog, 'w') as f:
+            f.write('#!/bin/sh\nsleep 30 &\necho $! > "%s"\nwait\n' % pidfile)
+        os.chmod(prog, 0o755)
+        with mock.patch.object(ccd, 'HELPER_WAIT_ASK', 1), redirect_stderr(io.StringIO()):
+            ccd.SAID.clear()
+            self.assertEqual(ccd.helper_get_many(prog, ['a'], ask=True), {})
+        with open(pidfile) as f:
+            child = int(f.read())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
 
     def start_asks(self, interactive=True, env=None):
         asked = []

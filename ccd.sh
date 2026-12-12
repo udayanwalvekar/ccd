@@ -403,14 +403,24 @@ def helper_get_many(prog, keys, ask=False):
     it one account at a time. Says nothing itself: the one-at-a-time asks say what went wrong."""
     global HELPER_DOWN
     HELPER_DOWN = False
+    wait = HELPER_WAIT_ASK if ask else HELPER_WAIT
     try:
-        r = subprocess.run([prog, 'get-many'] + list(keys), capture_output=True, text=True, env=addon_env(ask),
-                           timeout=HELPER_WAIT_ASK if ask else HELPER_WAIT)
-    except subprocess.TimeoutExpired:  # it waited out its server: asking per account would wait the same again
-        r = subprocess.CompletedProcess([], TEMPFAIL, '', "the login helper didn't answer in %d s"
-                                        % (HELPER_WAIT_ASK if ask else HELPER_WAIT))
+        # Its own process group, so that giving up on it also ends what it started (a fingerprint prompt left on
+        # screen for a chat that already started would be wrong: review, 12 Dec 2026).
+        p = subprocess.Popen([prog, 'get-many'] + list(keys), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, text=True, env=addon_env(ask), start_new_session=True)
     except Exception:
         return None
+    try:
+        out, err = p.communicate(timeout=wait)
+        r = subprocess.CompletedProcess(p.args, p.returncode, out, err)
+    except subprocess.TimeoutExpired:  # it waited out its server: asking per account would wait the same again
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        r = subprocess.CompletedProcess(p.args, TEMPFAIL, '', "the login helper didn't answer in %d s" % wait)
     if r.returncode == TEMPFAIL:  # its store can't answer right now: asking one account at a time would only wait
         HELPER_DOWN = True      # again, so no token comes from it this time (the Keychain is still asked)
         say_once('ccd: %s; using the Keychain' % (last_line(r.stderr) or "the login helper couldn't answer"))
