@@ -50,7 +50,9 @@ as `<helper> get|store|erase <account>`. A token goes in on stdin and comes back
 A helper may also answer `<helper> get-many <account> <account> ...` (one ask for every account, for a helper that
 asks a server): one line `<account> <token>` per token it has, exit 0. ccd asks that first at a chat start; a helper
 that fails it or prints nothing is asked one account at a time instead, as before. A helper whose server can't answer
-right now exits 75 instead: ccd then goes straight to its Keychain, without asking per account.
+right now exits 75 instead: ccd then goes straight to its Keychain, without asking per account. When he starts a chat at
+a terminal, ccd sets CCD_MAY_ASK=1 for get-many and waits up to 60 s: the helper may then ask him (a fingerprint, a
+password); never for a move behind a chat or for a script.
 With a login helper, a plain start of a chat ccd stays behind uses each account's figures from a check under 2 minutes
 old (20 s near a limit; never past a reset) instead of checking it again, and checks them again in the background once
 the chat is up; ccdm, ccdr, scripts, moves and chats started with words of their own always check.
@@ -83,7 +85,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.11.0'
+VERSION = '1.12.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -102,6 +104,7 @@ TOKEN_RE = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{20,}')
 ADDON_WORD = re.compile(r'[a-z][a-z0-9-]*')  # a word that can name an add-on: ccd <word> runs ccd-<word>
 HELPER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')  # a login helper's name: "token_helper": "1password" etc.
 HELPER_WAIT = 20  # seconds a login helper may take (it may ask a server)
+HELPER_WAIT_ASK = 60  # ...when it may ask him (CCD_MAY_ASK): a finger on Touch ID can take a while
 TEMPFAIL = 75  # a helper's get-many exit for "my store can't answer right now" (EX_TEMPFAIL): don't ask per account
 HELPER_DOWN = False  # the last get-many found the helper's store unreachable (exit 75, or no answer in HELPER_WAIT)
 
@@ -236,11 +239,14 @@ def read_tokens():
         return {}
 
 
-def addon_env():
+def addon_env(ask=False):
     """What an add-on or a login helper is started with: ccd's environment without a chat's token, plus where ccd keeps
-    its settings and which ccd this is."""
-    env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
+    its settings and which ccd this is. CCD_MAY_ASK=1 (`ask`) only when he is at the keyboard starting a chat: the helper
+    may then ask him (a fingerprint, a password); never for a move behind a chat, where nobody asked for a prompt."""
+    env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_OAUTH_TOKEN', 'CCD_MAY_ASK')}
     env.update(CCD_HOME=HOME, CCD_VERSION=VERSION)
+    if ask:
+        env['CCD_MAY_ASK'] = '1'
     return env
 
 
@@ -341,7 +347,7 @@ def helper_get(prog, key):
     return None
 
 
-def helper_get_many(prog, keys):
+def helper_get_many(prog, keys, ask=False):
     """Every account's token in one ask (`<helper> get-many <key> ...`, 11 Dec 2026: a helper that asks a server over a
     slow line pays for that line once, not once per account): {key: token} for the ones it has, or None when this
     helper can't answer that way (fails, can't run, prints something else, or prints nothing: a helper that doesn't
@@ -350,10 +356,11 @@ def helper_get_many(prog, keys):
     global HELPER_DOWN
     HELPER_DOWN = False
     try:
-        r = subprocess.run([prog, 'get-many'] + list(keys), capture_output=True, text=True, timeout=HELPER_WAIT,
-                           env=addon_env())
+        r = subprocess.run([prog, 'get-many'] + list(keys), capture_output=True, text=True, env=addon_env(ask),
+                           timeout=HELPER_WAIT_ASK if ask else HELPER_WAIT)
     except subprocess.TimeoutExpired:  # it waited out its server: asking per account would wait the same again
-        r = subprocess.CompletedProcess([], TEMPFAIL, '', "the login helper didn't answer in %d s" % HELPER_WAIT)
+        r = subprocess.CompletedProcess([], TEMPFAIL, '', "the login helper didn't answer in %d s"
+                                        % (HELPER_WAIT_ASK if ask else HELPER_WAIT))
     except Exception:
         return None
     if r.returncode == TEMPFAIL:  # its store can't answer right now: asking one account at a time would only wait
@@ -725,12 +732,13 @@ def named(label, plan):
     return '%s ($%s)' % (label, plan) if plan and not re.search(r'\$\d', label) else label
 
 
-def accounts():
+def accounts(ask=False):
+    """Every account with its login. `ask`: he is at the keyboard starting a chat, so a login helper may ask him."""
     out = [a for a in [login()] if a]
     mine = added()
     prog = helper()
     if mine and prog:  # a helper may ask a server: every account in one ask, else every account at once
-        many = helper_get_many(prog, [key for key, _, _ in mine])
+        many = helper_get_many(prog, [key for key, _, _ in mine], ask)
         with ThreadPoolExecutor(len(mine)) as pool:
             got = list(pool.map(lambda a: token_get(a[0], many), mine))
     else:
@@ -1417,6 +1425,14 @@ CPU_BUSY = 5.0  # percent of one processor: above it, a background command of th
 CPU_WINDOW = 15  # seconds it must stay below that before the chat may be closed (a batch pauses between jobs)
 MOVES = os.path.join(HOME, 'moves.log')
 PICKS = os.path.join(HOME, 'picks.log')  # every pick with every account's tokens left and hours to its weekly reset
+
+
+def interactive():
+    """A person at a terminal: ccd's input and output are both a terminal."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
 
 
 def auto_on():
@@ -3882,7 +3898,8 @@ def main():
     # stderr, which the script passes back in CCD_SKIP if this try stops at a limit too.
     script = 'CCD_SKIP' in os.environ
     skip = {k.strip() for k in (os.environ.get('CCD_SKIP') or '').split(',') if k.strip()}
-    accts = [a for a in accounts() if a['key'] not in skip]  # passed over before any check: no request is sent on them
+    at_keyboard = not script and interactive()  # (a bot or a script starting ccd never gets a prompt)
+    accts = [a for a in accounts(at_keyboard) if a['key'] not in skip]  # passed over before any check: no request is sent on them
     if want:
         accts = [a for a in accts if a.get('plan') == want]
         if not accts:

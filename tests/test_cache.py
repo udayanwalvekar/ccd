@@ -330,5 +330,60 @@ class WhatAMoveLearns(unittest.TestCase):
         self.assertEqual(self.look(answers(x=1.0)[1], keys=('team', 'x')), (None, False))
 
 
+
+class MayAsk(unittest.TestCase):
+    """ccd 1.12.0 (12 Dec 2026, his "build the fingerprint lock backup"): a login helper may ask him (his fingerprint)
+    only when he starts a chat at a terminal; never for a move behind a chat, a script or a bot."""
+
+    def test_the_helper_hears_it_only_when_asked_and_never_inherits_it(self):
+        with mock.patch.dict(os.environ, {'CCD_MAY_ASK': '1'}):  # set by whatever started ccd: not passed on
+            self.assertNotIn('CCD_MAY_ASK', ccd.addon_env())
+            self.assertEqual(ccd.addon_env(ask=True)['CCD_MAY_ASK'], '1')
+
+    def test_get_many_that_may_ask_waits_60_seconds(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(ask=kw['env'].get('CCD_MAY_ASK'), wait=kw['timeout'])
+            return mock.Mock(returncode=0, stdout='a %s\n' % TOKEN, stderr='')
+        with mock.patch.object(ccd.subprocess, 'run', side_effect=fake_run):
+            ccd.helper_get_many('/x/h', ['a'], ask=True)
+            self.assertEqual(seen, {'ask': '1', 'wait': 60})
+            ccd.helper_get_many('/x/h', ['a'])
+            self.assertEqual(seen, {'ask': None, 'wait': 20})
+
+    def start_asks(self, interactive=True, env=None):
+        asked = []
+        with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts()), \
+             mock.patch.object(ccd, 'interactive', return_value=interactive), \
+             mock.patch.object(ccd, 'ping', side_effect=answers()[1]), mock.patch.object(ccd, 'auto_on', return_value=False), \
+             mock.patch.object(ccd, 'note_pick'), mock.patch.object(ccd.os, 'execve'), \
+             mock.patch.object(sys, 'argv', ['ccd']), mock.patch.dict(os.environ, env or {}), redirect_stderr(io.StringIO()):
+            if 'CCD_SKIP' not in (env or {}):
+                os.environ.pop('CCD_SKIP', None)
+            try:
+                ccd.main()
+            except SystemExit:
+                pass
+        return asked
+
+    def test_a_start_at_a_terminal_may_ask(self):
+        self.assertEqual(self.start_asks(), [True])
+
+    def test_a_start_without_a_terminal_never_does(self):  # Kai, the WhatsApp assistant, cron
+        self.assertEqual(self.start_asks(interactive=False), [False])
+
+    def test_a_script_never_does(self):
+        self.assertEqual(self.start_asks(env={'CCD_SKIP': ''}), [False])
+
+    def test_a_move_never_does(self):
+        asked = []
+        with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts('team', 'x')), \
+             mock.patch.object(ccd, 'ping', side_effect=answers()[1]), mock.patch.object(ccd, 'remember', side_effect=lambda a: a), \
+             mock.patch.object(ccd, 'note_pick'):
+            ccd.room_elsewhere('team')
+        self.assertEqual(asked, [False])
+
+
 if __name__ == '__main__':
     unittest.main()
