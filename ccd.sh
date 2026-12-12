@@ -66,8 +66,9 @@ carry a chat over to another of your accounts by itself when the one it is on ru
   cx              the same for Codex: cx, cxm, cxr, cx add, cx accounts (cx help)
 
 Your usual Claude Code login needs no setup: ccd reads it from the macOS Keychain and never refreshes it. Accounts you
-add are kept in the Keychain too (service "ccd"); a token only ever goes into the environment of the one chat that
-uses it, and ccd never prints one. An account is checked with a 1-token Haiku call, reading the 5-hour and weekly
+add are kept in the Keychain too (service "ccd"); a token only ever goes to the one chat that uses it, through a
+private pipe rather than its environment (any program on the Mac can read a running program's environment), and ccd
+never prints one. An account is checked with a 1-token Haiku call, reading the 5-hour and weekly
 limits from the response headers.
 
 Every chat ccd starts in a terminal is watched: ccd stays behind it, and when the chat stops at a usage limit (or
@@ -85,7 +86,8 @@ account it picked (`ccd-account=<key>` on stderr); if that call stops at a limit
 (comma-separated as they add up): those accounts are passed over (never even checked). With CCD_SKIP set ccd never
 falls back to your usual login: no account with room = exit 75, no account it could check = exit 1.
 Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts with, [] for Claude Code's own
-permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list).
+permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list; "login_pipe": false hands
+a chat its token in its environment, as before 1.10.0).
 
 Add-ons: `ccd <word>` runs a program called ccd-<word> on your PATH, the way git, kubectl and gh run theirs; ccd's own
 commands always win. It gets the words after its name, CCD_HOME (ccd's settings folder) and CCD_VERSION, never a
@@ -125,7 +127,7 @@ import math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.9.0'
+VERSION = '1.10.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -282,6 +284,29 @@ def addon_env():
     env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
     env.update(CCD_HOME=HOME, CCD_VERSION=VERSION)
     return env
+
+
+def by_pipe(env):
+    """The chat's login goes to claude through a private pipe instead of its environment: any program on this Mac can
+    read a running program's environment (ps eww shows it), but not the pipe. Claude Code reads the login once, at the
+    start, from the descriptor CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR names (not in Anthropic's docs; checked 12 Dec
+    2026 on 2.1.332, the stable release, and 2.1.346: pipe only = signed in, the programs a chat runs see neither).
+    "login_pipe": false in the settings keeps the old way. Returns the environment to start claude with and the pipe's
+    read end, for ccd to close once claude has it (None when there is no token to pass)."""
+    env = dict(env)
+    env.pop('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', None)  # one we were started with would point at another file
+    token = env.get('CLAUDE_CODE_OAUTH_TOKEN')
+    if not token or settings().get('login_pipe', True) is False:
+        return env, None
+    del env['CLAUDE_CODE_OAUTH_TOKEN']
+    r, w = os.pipe()
+    try:
+        os.write(w, token.encode())  # ~110 bytes: far under a pipe's buffer, so this never waits on claude
+    finally:
+        os.close(w)
+    os.set_inheritable(r, True)
+    env['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'] = str(r)
+    return env, r
 
 
 def on_path(name):
@@ -1596,7 +1621,12 @@ def supervise(args, env, account, want):
     env = dict(env, CCD_BEHIND=str(os.getpid()))  # lets `ccdr` see that a chat's window has ccd behind it
     while True:
         move, stop = {}, threading.Event()
-        child = subprocess.Popen([CLAUDE] + words, env=env, close_fds=False)  # same open files as before
+        start_env, pipe = by_pipe(env)
+        try:
+            child = subprocess.Popen([CLAUDE] + words, env=start_env, close_fds=False)  # same open files as before
+        finally:
+            if pipe is not None:
+                os.close(pipe)  # claude has its own copy
         state['pid'] = child.pid
         if state['closing']:  # told to end in the moment between two chats: the new one ends too
             pass_on(signal.SIGTERM, None)
@@ -3868,6 +3898,7 @@ def main():
     # chat, not those words, so such a chat is started the plain way and left alone.
     if auto_on() and not own_words:
         sys.exit(supervise(args, env, env.get('CCD_ACCOUNT', 'main'), want))
+    env, _ = by_pipe(env)
     os.execve(CLAUDE, [CLAUDE] + flags_for(args) + args, env)
 
 
