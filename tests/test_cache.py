@@ -330,5 +330,84 @@ class WhatAMoveLearns(unittest.TestCase):
         self.assertEqual(self.look(answers(x=1.0)[1], keys=('team', 'x')), (None, False))
 
 
+
+class MayAsk(unittest.TestCase):
+    """ccd 1.12.0 (12 Dec 2026, his "build the fingerprint lock backup"): a login helper may ask him (his fingerprint)
+    only when he starts a chat at a terminal; never for a move behind a chat, a script or a bot."""
+
+    def test_the_helper_hears_it_only_when_asked_and_never_inherits_it(self):
+        with mock.patch.dict(os.environ, {'CCD_MAY_ASK': '1'}):  # set by whatever started ccd: not passed on
+            self.assertNotIn('CCD_MAY_ASK', ccd.addon_env())
+            self.assertEqual(ccd.addon_env(ask=True)['CCD_MAY_ASK'], '1')
+
+    def test_get_many_that_may_ask_hears_so_and_waits_60_seconds(self):
+        d = tempfile.mkdtemp(prefix='ccd-ask-')
+        prog = os.path.join(d, 'ccd-token-x')
+        with open(prog, 'w') as f:
+            f.write('#!/bin/sh\necho "$CCD_MAY_ASK" > "%s/asked"\necho "a %s"\n' % (d, TOKEN))
+        os.chmod(prog, 0o755)
+        waits = []
+        real = ccd.subprocess.Popen.communicate
+
+        def communicate(p, timeout=None, **kw):
+            waits.append(timeout)
+            return real(p, timeout=timeout, **kw)
+        with mock.patch.object(ccd.subprocess.Popen, 'communicate', communicate):
+            self.assertEqual(ccd.helper_get_many(prog, ['a'], ask=True), {'a': TOKEN})
+            with open(os.path.join(d, 'asked')) as f:
+                self.assertEqual(f.read().strip(), '1')
+            ccd.helper_get_many(prog, ['a'])
+            with open(os.path.join(d, 'asked')) as f:
+                self.assertEqual(f.read().strip(), '')
+        self.assertEqual(waits, [60, 20])
+
+    def test_giving_up_ends_what_the_helper_started_too(self):  # (a fingerprint prompt never outlives the wait)
+        d = tempfile.mkdtemp(prefix='ccd-ask-')
+        prog, pidfile = os.path.join(d, 'ccd-token-x'), os.path.join(d, 'child')
+        with open(prog, 'w') as f:
+            f.write('#!/bin/sh\nsleep 30 &\necho $! > "%s"\nwait\n' % pidfile)
+        os.chmod(prog, 0o755)
+        with mock.patch.object(ccd, 'HELPER_WAIT_ASK', 1), redirect_stderr(io.StringIO()):
+            ccd.SAID.clear()
+            self.assertEqual(ccd.helper_get_many(prog, ['a'], ask=True), {})
+        with open(pidfile) as f:
+            child = int(f.read())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def start_asks(self, interactive=True, env=None):
+        asked = []
+        with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts()), \
+             mock.patch.object(ccd, 'interactive', return_value=interactive), \
+             mock.patch.object(ccd, 'ping', side_effect=answers()[1]), mock.patch.object(ccd, 'auto_on', return_value=False), \
+             mock.patch.object(ccd, 'note_pick'), mock.patch.object(ccd.os, 'execve'), \
+             mock.patch.object(sys, 'argv', ['ccd']), mock.patch.dict(os.environ, env or {}), redirect_stderr(io.StringIO()):
+            if 'CCD_SKIP' not in (env or {}):
+                os.environ.pop('CCD_SKIP', None)
+            try:
+                ccd.main()
+            except SystemExit:
+                pass
+        return asked
+
+    def test_a_start_at_a_terminal_may_ask(self):
+        self.assertEqual(self.start_asks(), [True])
+
+    def test_a_start_without_a_terminal_never_does(self):  # Kai, the WhatsApp assistant, cron
+        self.assertEqual(self.start_asks(interactive=False), [False])
+
+    def test_a_script_never_does(self):
+        self.assertEqual(self.start_asks(env={'CCD_SKIP': ''}), [False])
+
+    def test_a_move_never_does(self):
+        asked = []
+        with mock.patch.object(ccd, 'accounts', side_effect=lambda ask=False: asked.append(ask) or accts('team', 'x')), \
+             mock.patch.object(ccd, 'ping', side_effect=answers()[1]), mock.patch.object(ccd, 'remember', side_effect=lambda a: a), \
+             mock.patch.object(ccd, 'note_pick'):
+            ccd.room_elsewhere('team')
+        self.assertEqual(asked, [False])
+
+
 if __name__ == '__main__':
     unittest.main()
