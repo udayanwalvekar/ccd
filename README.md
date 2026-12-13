@@ -12,7 +12,7 @@ ccd does three main things:
 
 1. **It always starts Claude Code in dangerously mode** (`--permission-mode bypassPermissions`). No permission prompts. Claude doesn't stop to ask you before it runs a command or changes a file.
 2. **You can add all your Claude subscriptions.** You never have to worry about swapping tokens by hand again. ccd spreads your chats over them, with more going to the accounts whose weekly limit resets sooner, so usage that would otherwise expire unused gets used (see below). Want one account used most, like your own? You can make it your primary with `ccd primary <name>` (optional; without one, nothing changes): most chats go to it, and the others take the rest and take over when it's full.
-3. **When one account runs out, ccd moves your chat to another one by itself.** You don't start a new chat. Claude still has the whole conversation, in the same window.
+3. **When one account runs out, ccd moves your chat to another one by itself.** Same window, nothing for you to do. A short chat comes back whole. A long one starts fresh, so the new account doesn't re-read all of it: ccd saves the old chat as a file, and Claude searches it when it needs something from it.
 
 Chats start fast with a login helper (see [Add-ons](#add-ons)): a plain start reuses each account's usage figures from a check in the last 2 minutes instead of checking every account again (20 seconds for an account near a limit, never past a reset), and checks them again in the background. An account whose token was revoked isn't checked again at a start for a day, unless its token changes. `ccdm`, `ccdr`, scripts, moves and chats started with words of their own always check.
 
@@ -95,6 +95,8 @@ Then I needed more usage, so I added more Claude accounts. Every switch meant ta
 
 Then came the next problem. A long chat would run out on its account, and I had two bad options: wait for that account to reset, or ask another Claude to read the old chat and start over. So I automated that too. Now when a chat hits its limit, ccd reopens the same chat on another account, in the same window, with nothing summarised.
 
+But every move made the new account read the whole chat again, sometimes 800,000 tokens in one go, and every step after that read it again. So now a long chat starts fresh instead. ccd saves the old chat as a file and gives Claude a short page: where things stood, everything I said, and the last part of the chat word for word. Claude searches the old chat only when it needs to: before redoing something, when I mention something that isn't on the page, before saying it's done, or when it hits an error the old chat may have solved.
+
 Some tasks are really long and need the usage of a $200 plan, not a $100 one. So `ccd 200` only uses my $200 accounts.
 
 And sometimes I just want to pick the account myself. So I added `ccdm` (m = manual).
@@ -115,6 +117,7 @@ A script can run `ccd -p "..."` like `claude -p`. It starts on the account ccd w
 - It does the same when Claude stops with "Your organization has disabled Claude subscription access for Claude Code": that account can't go on either.
 - If the chat has a command still working, like a build, it waits until that's done. Something that just sits there, like a preview server, isn't waited for: it stops with the move, and Claude is told to restart it.
 - If no account has room, the chat stays as it is, and ccd checks again every 5 minutes.
-- Every automatic move is written to `~/.config/ccd/moves.log`.
+- A chat whose last request was over 150,000 tokens starts fresh on the new account instead of reopening whole. ccd saves the whole chat in `~/.config/ccd/old-chats/` (`<id>.md`, plain words: what you said, what Claude said, every command and the start of its output) and a short start page beside it (`<id>.start.md`). The new chat reads only the start page. It says when to search the old chat: before doing something the old chat may already have done, before answering about something the page doesn't show, when you mention something that isn't on it, before saying work is done, and when it hits an error. If a chat that started fresh moves again, the new page points back to every older chat. `ccdr` does the same. Saved chats are deleted after 30 days. To always reopen the whole chat, put `"light_moves": false` in `~/.config/ccd/config.json` (or start ccd with `CCD_FULL_MOVE=1`).
+- Every automatic move is written to `~/.config/ccd/moves.log`. A fresh start is marked there.
 
 Use ccd only with your own Claude accounts. Sharing a login with someone else is against Anthropic's [terms](https://www.anthropic.com/legal/consumer-terms).

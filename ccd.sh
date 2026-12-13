@@ -73,7 +73,12 @@ limits from the response headers.
 
 Every chat ccd starts in a terminal is watched: ccd stays behind it, and when the chat stops at a usage limit (or
 because Claude Code was switched off for its account) while another account has room, ccd closes it and reopens the
-same chat there, in the same window. `CCD_AUTO=0` switches that off, and a chat started with words of its own for
+same chat there, in the same window. A long chat (its last request over 150K tokens) carries on as a fresh chat
+instead (since 1.14.0): ccd saves the whole chat as a plain file in ~/.config/ccd/old-chats with a short start page
+beside it (where things stood, his messages, the end of the chat word for word, and when to search the whole chat),
+and the new chat reads only that page, so the new account doesn't re-read the whole chat; ccdr does the same.
+"light_moves": false in the settings, or CCD_FULL_MOVE=1, reopens the whole chat as before. Saved chats go after 30
+days. `CCD_AUTO=0` switches moves off, and a chat started with words of its own for
 claude (`ccd --model x`) is never watched: claude is then started the plain way, with nothing behind it. Words that
 only choose the chat and give it a first message (`ccd --resume <id> "carry on"`, `ccd -c`) keep it watched: a move
 reopens the chat by its id, so they lose nothing.
@@ -87,7 +92,7 @@ account it picked (`ccd-account=<key>` on stderr); if that call stops at a limit
 falls back to your usual login: no account with room = exit 75, no account it could check = exit 1.
 Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts with, [] for Claude Code's own
 permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list; "login_pipe": false hands
-a chat its token in its environment, as before 1.10.0).
+a chat its token in its environment, as before 1.10.0; "light_moves": false reopens a moved chat whole, however long).
 
 Add-ons: `ccd <word>` runs a program called ccd-<word> on your PATH, the way git, kubectl and gh run theirs; ccd's own
 commands always win. It gets the words after its name, CCD_HOME (ccd's settings folder) and CCD_VERSION, never a
@@ -136,7 +141,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.13.0'
+VERSION = '1.14.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1547,8 +1552,301 @@ def carry_words(chat, extra):
         os.chdir(chat['cwd'])  # claude keeps a chat under the folder it began in
     print('ccdr: carrying on “%s”%s' % (cut(chat['title'], 58), ' as a copy' if copy else ''), file=sys.stderr)
     # His own words after the id go to claude as they are; the carry-on note is only sent when he gave none.
+    light = light_start(chat['id'], chat.get('path') or chat_path(chat['id']),
+                        'limit' if chat['limited'] else 'picked', copy=copy, extra=extra)
+    if light:
+        return [light]
     note = [NUDGE_COPY if copy else NUDGE] if chat['limited'] and not extra else []
     return ['--resume', chat['id']] + (['--fork-session'] if copy else []) + note + extra
+
+
+# ---- light moves (13 Dec 2026): a big chat carries on as a fresh chat that reads a short start page ----------
+# His words: "when CCDR hits it, which is from CCD to new chat, that's the time where I am worried. It has to read the
+# full chat again ... we should save the old file into a old chat markdown, and as a rule, allow it to search through
+# ... whenever it needs." Reopening a chat on another account re-reads all of it at cache-write price (32 moves on his
+# Mac, 2-12 Dec: 100K-840K tokens each), and every step after re-reads it again. So past LIGHT_MIN the whole chat is
+# saved as a plain file, a short start page is written beside it, and the new chat starts from that page alone.
+# Nothing here calls a model: the page is cut from the chat file itself. Any fault = the old way, the whole chat.
+OLD_CHATS = os.path.join(HOME, 'old-chats')
+LIGHT_MIN = 150000  # tokens in the chat's last request: a smaller chat is reopened whole (cheap, nothing lost)
+KEEP_OLD_CHATS = 30 * 86400  # saved chats older than this are deleted when a new one is saved
+START_CAP = 90000  # characters in the start page (~25K tokens): one Read, well under its limit
+HIS_CAP, HIS_EACH = 30000, 4000  # his messages on the page: all of them, each and all together cut to these
+TAIL_CAP = 30000  # the end of the chat, word for word
+SUMMARY_CAP = 16000  # the summary Claude Code wrote when the chat was last compacted
+OUT_CAP = {'Bash': 1500, 'Read': 300}  # characters kept of a tool's output in the saved chat; others: OUT_EACH
+OUT_EACH = 800
+LIGHT_MARK = 'ccd started this chat fresh'  # in the first message of a chat that began from a start page
+RULE = """## When to look in the earlier chat
+The whole earlier chat is saved word for word (his messages, your replies, every command and the start of its
+output). Search it with grep for a few words and read only the parts that match; never read it whole. Search it
+before you:
+1. do something it may already have done or decided (a fix, a file, a message sent, a build, a choice he made), so
+   nothing is redone or undone blind;
+2. answer anything about what was said, decided, tried or found earlier that this page does not show;
+3. act on something he mentions that is not on this page ("like I said", "that one", a name, a link, a number);
+4. say a piece of work is done: check his asks below and what the earlier chat already checked;
+5. hit an error or a wall: see whether the earlier chat met it and how it got past.
+Otherwise work from this page and leave the earlier chat closed. If a search finds nothing, say what is missing
+instead of guessing."""
+
+
+def light_on():
+    """Light moves unless the settings say "light_moves": false or CCD_FULL_MOVE=1 asks for the whole chat."""
+    return settings().get('light_moves', True) is not False and os.environ.get('CCD_FULL_MOVE') != '1'
+
+
+def chat_tokens(path):
+    """How many tokens the chat's last request carried (what a reopened chat re-reads); 0 if not known."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            f.seek(max(0, size - TAIL))
+            lines = f.read().split(b'\n')
+    except OSError:
+        return 0
+    for raw in reversed(lines):
+        if b'"usage"' not in raw or not raw.startswith(b'{"parentUuid"'):
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        u = (d.get('message') or {}).get('usage') if d.get('type') == 'assistant' and not d.get('isSidechain') else None
+        if isinstance(u, dict):
+            n = sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+            if n:
+                return n
+    return 0
+
+
+def clock(d):
+    t = when_of(d)
+    return time.strftime('%d %b %H:%M', time.localtime(t)) if t else ''
+
+
+def clip(text, cap, note='cut'):
+    """At most cap characters: the start and the end, with how much was left out between."""
+    text = text or ''
+    if len(text) <= cap:
+        return text
+    head = cap * 2 // 3
+    return '%s\n… (%s: %d characters left out) …\n%s' % (text[:head], note, len(text) - cap, text[-(cap - head):])
+
+
+def tool_line(block):
+    """One tool call as a short line: what it ran, read or changed."""
+    name, inp = block.get('name') or '?', block.get('input') if isinstance(block.get('input'), dict) else {}
+    what = (inp.get('command') or inp.get('file_path') or inp.get('path') or inp.get('pattern') or inp.get('url')
+            or inp.get('query') or inp.get('description') or inp.get('prompt') or inp.get('skill'))
+    if not isinstance(what, str):
+        what = json.dumps(inp, ensure_ascii=False)
+    return '→ %s: %s' % (name, ' '.join(clip(what, 400).split()) if name != 'Bash' else clip(what, 600))
+
+
+def result_text(block):
+    c = block.get('content')
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return '\n'.join(b.get('text') or '' if b.get('type') == 'text' else '[%s]' % b.get('type')
+                         for b in c if isinstance(b, dict))
+    return ''
+
+
+def his_words(d, m):
+    """His own typed (or queued) words in a chat line, else None."""
+    if d.get('isMeta') or d.get('isCompactSummary') or (d.get('origin') or {}).get('kind') != 'human':
+        return None
+    text = words_of(m).strip()
+    return text if text and LIGHT_MARK not in text else None
+
+
+def save_old_chat(sid, path):
+    """The whole chat as a plain file (old-chats/<id>.md) and its start page (old-chats/<id>.start.md).
+    Returns (record, start, title) or None. Reads the chat file once, line by line: they pass 100 MB."""
+    os.makedirs(OLD_CHATS, mode=0o700, exist_ok=True)
+    record, start = os.path.join(OLD_CHATS, sid + '.md'), os.path.join(OLD_CHATS, sid + '.start.md')
+    tmp = record + '.%d.tmp' % os.getpid()
+    his, tail, files, names, titles = [], [], [], {}, {}
+    summary = todos = earlier_start = cwd = None
+    first = last = None
+    tail_len = 0
+
+    def keep(piece):  # the end of the chat, word for word, for the start page
+        nonlocal tail_len
+        tail.append(piece)
+        tail_len += len(piece)
+        while tail_len > TAIL_CAP and len(tail) > 1:
+            tail_len -= len(tail.pop(0))
+
+    with open(path, 'rb') as src, open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
+        for raw in src:
+            if raw.startswith(b'{"type":"'):  # titles, request copies, modes: never part of the talk
+                if raw.startswith((b'{"type":"ai-title"', b'{"type":"custom-title"')):
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    titles[d.get('type')] = d.get('customTitle') or d.get('aiTitle') or titles.get(d.get('type'))
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get('type') not in ('user', 'assistant') or d.get('isSidechain'):
+                continue
+            m = d.get('message') if isinstance(d.get('message'), dict) else {}
+            cwd = cwd or d.get('cwd')
+            first, last = first or clock(d), clock(d) or last
+            content = m.get('content')
+            blocks = content if isinstance(content, list) else []
+            if d['type'] == 'user':
+                if d.get('isCompactSummary'):
+                    summary = words_of(m)
+                    out.write('\n## %s · Summary Claude Code wrote when this chat was compacted\n%s\n' % (clock(d), summary))
+                    continue
+                said = his_words(d, m)
+                if said is None and earlier_start is None and LIGHT_MARK in words_of(m):
+                    found = re.search(r'old-chats/([A-Za-z0-9_-]+)\.start\.md', words_of(m))
+                    earlier_start = os.path.join(OLD_CHATS, found.group(1) + '.start.md') if found else ''
+                if said is not None:
+                    his.append('[%s] %s' % (clock(d), clip(said, HIS_EACH, 'cut, the whole message is in the earlier chat')))
+                    piece = '\n## %s · Udayan\n%s\n' % (clock(d), said)
+                    out.write(piece)
+                    keep(piece)
+                elif not d.get('isMeta') and words_of(m).strip() and LIGHT_MARK not in words_of(m):
+                    out.write('\n· %s · note to Claude: %s\n' % (clock(d), ' '.join(clip(words_of(m), 600).split())))
+                for b in blocks:
+                    if isinstance(b, dict) and b.get('type') == 'tool_result':
+                        name = names.get(b.get('tool_use_id'), '')
+                        piece = '  ⎿ %s\n' % clip(result_text(b), OUT_CAP.get(name, OUT_EACH)).replace('\n', '\n    ')
+                        out.write(piece)
+                        keep(piece)
+                continue
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'text' and (b.get('text') or '').strip():
+                    piece = '\n### %s · Claude\n%s\n' % (clock(d), b['text'].strip())
+                elif b.get('type') == 'tool_use':
+                    names[b.get('id')] = b.get('name')
+                    inp = b.get('input') if isinstance(b.get('input'), dict) else {}
+                    if b.get('name') in ('Edit', 'Write', 'NotebookEdit', 'MultiEdit') and inp.get('file_path'):
+                        files.append(inp['file_path'])
+                    if b.get('name') == 'TodoWrite' and isinstance(inp.get('todos'), list):
+                        todos = inp['todos']
+                    piece = tool_line(b) + '\n'
+                else:
+                    continue  # thinking: never saved
+                out.write(piece)
+                keep(piece)
+    if first is None:
+        os.unlink(tmp)
+        return None
+    title = titles.get('custom-title') or titles.get('ai-title') or (his[0][his[0].find(']') + 2:] if his else sid)
+    title = ' '.join(title.split())[:80]
+    size = chat_tokens(path)
+    earlier, his_before = [], ''
+    if earlier_start:
+        try:
+            page = open(earlier_start).read()
+            earlier = re.findall(r'^  - (\S+\.md)$', page, re.M)
+            part = re.search(r'^## His messages, in order, word for word\n(.*?)(?=^## (?:Task list when it stopped|Files changed in that chat|The end of that chat)|\Z)', page, re.M | re.S)
+            his_before = part.group(1).strip() if part else ''
+        except OSError:
+            pass
+    chain = [record] + [e for e in earlier if e != record]
+    head = '# Earlier chat: %s\nChat %s, begun in %s, %s to %s. Saved by ccd when it carried this chat over to a fresh\n' \
+           'start. The raw chat file is %s\n' % (title, sid, cwd or '?', first, last, path)
+    if earlier[:1]:
+        head += 'This chat itself carried on from older ones, saved as:\n%s\n' % '\n'.join('  - ' + e for e in earlier)
+    with open(tmp) as f, open(os.open(record + '.%d.new' % os.getpid(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                              'w') as out:
+        out.write(head + '\n---\n')
+        shutil.copyfileobj(f, out)
+    os.replace(record + '.%d.new' % os.getpid(), record)
+    os.unlink(tmp)
+
+    his_text = '\n\n'.join(his)
+    if his_before:
+        his_text = his_before + '\n\n(… then, in the chat that was just saved:)\n\n' + his_text
+    if len(his_text) > HIS_CAP:  # the first ask and the latest ones matter most
+        his_text = clip(his_text, HIS_CAP, 'his messages cut here; all of them are in the earlier chat')
+    seen, changed = set(), []
+    for p in reversed(files):
+        if p not in seen:
+            seen.add(p)
+            changed.append(p)
+    parts = ['# Carrying on: %s' % title,
+             'This chat ran out of room on its account, and ccd started you fresh on another one instead of reloading the '
+             'whole chat (%s tokens), to save usage. Nothing is lost: the whole earlier chat is saved, word for word, '
+             'at:\n%s' % ('{:,}'.format(size) if size else 'a large number of',
+                         '\n'.join('  - ' + c for c in chain) + ('\n(the first is the chat that just stopped; the '
+                                                                  'others are older chats it carried on from)'
+                                                                  if len(chain) > 1 else '')),
+             'It began in %s.' % (cwd or '?'),
+             RULE]
+    if summary:
+        parts.append('## Where things stood at the last summary (written by Claude Code when the chat was compacted)\n'
+                     + clip(summary, SUMMARY_CAP, 'summary cut; all of it is in the earlier chat'))
+    parts.append('## His messages, in order, word for word\n' + (his_text or '(none in this chat)'))
+    if todos:
+        parts.append('## Task list when it stopped\n' + '\n'.join(
+            '- [%s] %s' % ((t.get('status') or '?'), t.get('content') or t.get('activeForm') or '')
+            for t in todos if isinstance(t, dict)))
+    if changed:
+        parts.append('## Files changed in that chat (latest first)\n' + '\n'.join('- ' + p for p in changed[:40]))
+    parts.append('## The end of that chat, word for word\n' + ''.join(tail).strip())
+    page = '\n\n'.join(parts) + '\n'
+    if len(page) > START_CAP:  # the end of the chat gives way first
+        over = len(page) - START_CAP
+        end = ''.join(tail).strip()
+        page = page.replace(end, '… (earlier part cut, it is in the earlier chat) …\n' + end[over + 80:])
+    with open(os.open(start + '.%d.new' % os.getpid(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
+        out.write(page)
+    os.replace(start + '.%d.new' % os.getpid(), start)
+    keep_ids = {os.path.basename(c)[:-len('.md')] for c in chain}  # this chat's line stays, however old
+    for old in glob.glob(os.path.join(OLD_CHATS, '*.md')):  # saved chats older than a month go
+        try:
+            if (os.path.basename(old).split('.')[0] not in keep_ids
+                    and time.time() - os.path.getmtime(old) > KEEP_OLD_CHATS):
+                os.unlink(old)
+        except OSError:
+            pass
+    return record, start, title
+
+
+def light_start(sid, path, why, copy=False, extra=(), said=''):
+    """The first message of a fresh chat that carries this one on, or None: reopen the whole chat as before
+    (light moves off, a chat small enough to reopen, or any fault while saving it)."""
+    if not (light_on() and path and chat_tokens(path) >= LIGHT_MIN):
+        return None
+    try:
+        saved = save_old_chat(sid, path)
+    except Exception:
+        saved = None
+    if not saved:
+        return None
+    record, start, _ = saved
+    msg = ('%s(%s from chat %s, to save usage.) Open %s with the Read tool first, all of it: it is short, and it says where things '
+           'stood, gives his messages and the end of that chat word for word, and says when to search the whole '
+           'earlier chat, saved at %s. ' % (said, LIGHT_MARK, sid, start, record))
+    if extra:
+        return msg + 'Then: ' + ' '.join(extra)
+    if why == 'picked':
+        return msg + 'Then tell me in two lines where things stand, and wait for me.'
+    if copy:
+        return msg + ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
+                      'switched off for that account). The first window is still open: background helpers, commands '
+                      'and timers started there belong to it and may still be running, so check (their output files, '
+                      'the running processes) before starting any of them again. If my last message was never '
+                      'answered, answer it now.')
+    return msg + ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
+                  'switched off for that account). If my last message was never answered, answer it now. Anything '
+                  'that was still running then (background helpers, background commands, timers) has ended: use the '
+                  'results that had come back, check on the rest, and restart only what had not finished or is still '
+                  'needed (a preview server, for example).')
 
 
 # ---- the automatic move: ccd stays behind the chat and carries it over when it stops at a limit --------
@@ -1868,11 +2166,12 @@ def note_pick(why, pick, accts):
         pass
 
 
-def note_move(sid, old, new):
+def note_move(sid, old, new, light=False):
     try:
         os.makedirs(os.path.dirname(MOVES), exist_ok=True)
         with open(MOVES, 'a') as f:
-            f.write('%s  chat %s  %s -> %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), sid, old, new))
+            f.write('%s  chat %s  %s -> %s%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), sid, old, new,
+                                                  '  (fresh start, whole chat saved)' if light else ''))
     except OSError:
         pass
 
@@ -1985,11 +2284,15 @@ def supervise(args, env, account, want):
         print('ccd: %s. Carrying on, on %s (%s).'
               % (('Claude Code is switched off for %s' if off else 'this chat reached its limit on %s')
                  % names.get(account, account), to['label'], how_full(to)), file=sys.stderr)
-        note_move(move['id'], account, to['key'])
         stopped_on[account] = time.time()
         said = '(ccd moved this chat from %s to %s at %s, because %s.) ' % (
             names.get(account, account), to['label'], time.strftime('%H:%M'),
             'Claude Code was switched off for the first' if off else 'the first reached its usage limit')  # claude clears the screen: say it in the chat
+        light = light_start(move['id'], chat_path(move['id']), 'limit', said=said)
+        note_move(move['id'], account, to['key'], light=bool(light))
+        if light:
+            print('ccd: the chat was big, so it carries on as a fresh chat; the whole chat is saved for it to search.',
+                  file=sys.stderr)
         account, env = to['key'], dict(env)
         env['CCD_ACCOUNT'] = account
         if account == 'main':
@@ -1999,7 +2302,7 @@ def supervise(args, env, account, want):
         name_account(env, to)  # from here on its tokens count on the new account
         # Nobody is there to answer claude's "summary or full?" question: the whole chat, always.
         env['CLAUDE_CODE_RESUME_THRESHOLD_MINUTES'] = '100000000'
-        words = flags + ['--resume', move['id'], said + NUDGE]
+        words = flags + ([light] if light else ['--resume', move['id'], said + NUDGE])
 
 
 class Menu:
@@ -2723,6 +3026,7 @@ def cmd_uninstall(args):
             os.unlink(os.path.join(HOME, name))
         except OSError:
             pass
+    shutil.rmtree(OLD_CHATS, ignore_errors=True)  # chats saved at light moves (the chats themselves stay in Claude Code)
     try:
         os.rmdir(CODEX_MOVING)  # empty unless a cx is moving a chat right now
     except OSError:
