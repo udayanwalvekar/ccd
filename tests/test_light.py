@@ -55,6 +55,14 @@ def a_chat(usage=BIG, first=None):
         line('user', '<task-notification>render finished</task-notification>', origin={'kind': 'task-notification'}),
         line('user', 'Base directory for this skill: huge skill body', isMeta=True),
         line('assistant', [{'type': 'text', 'text': 'HELPER ONLY'}], isSidechain=True),
+        compact({'parentUuid': None, 'isSidechain': False, 'type': 'attachment', 'timestamp': '2026-12-10T08:30:00Z',
+                 'attachment': {'type': 'queued_command', 'prompt': 'Also make Friday recurring', 'commandMode': 'prompt',
+                                'origin': {'kind': 'human'}}}),
+        compact({'parentUuid': None, 'isSidechain': False, 'type': 'attachment', 'timestamp': '2026-12-10T08:31:00Z',
+                 'attachment': {'type': 'queued_command', 'prompt': '<task-notification>QUEUED BOT</task-notification>',
+                                'commandMode': 'prompt', 'origin': {'kind': 'task-notification'}}}),
+        line('user', '(ccd moved this chat from team to Ultra at 08:40, because the first reached its usage limit.) '
+                     'Carry on from where you stopped.', **HUMAN),
         line('user', 'Why is the title not editable?', when='2026-12-10T09:00:00Z', **HUMAN),
         line('assistant', [{'type': 'text', 'text': 'The pencil was hidden; fixed it.'}], usage=usage,
              when='2026-12-10T09:01:00Z'),
@@ -73,6 +81,7 @@ class LightMoves(unittest.TestCase):
         self.on.start()
         self.addCleanup(self.on.stop)
         os.environ.pop('CCD_FULL_MOVE', None)
+        os.environ.pop('CCD_DRY_RUN', None)
 
     def write(self, sid='chat-1', text=None):
         path = os.path.join(self.dir, sid + '.jsonl')
@@ -109,6 +118,9 @@ class LightMoves(unittest.TestCase):
         self.assertIn('Book the 4th floor studio for Friday', his)
         self.assertIn('Why is the title not editable?', his)
         self.assertNotIn('render finished', his)  # notes to Claude are not his words
+        self.assertIn('Also make Friday recurring', his)  # typed while Claude was working
+        self.assertNotIn('QUEUED BOT', page)
+        self.assertNotIn('ccd moved this chat', his)  # an older move's note is not his
         self.assertIn('- [in_progress] Fix the title', page)
         self.assertIn('- /work/studio/page.tsx', page)
         self.assertIn('uses cal.com as reference', page)  # the last summary
@@ -121,7 +133,7 @@ class LightMoves(unittest.TestCase):
                            for i in range(200))
         _, start, _ = ccd.save_old_chat('chat-1', self.write(text=a_chat() + filler + '\n'))
         page = read(start)
-        self.assertLessEqual(len(page), ccd.START_CAP + 200)
+        self.assertLessEqual(len(page), ccd.START_CAP)
         self.assertIn('step 199', page)  # the very end stays
         self.assertNotIn('step 0 ', page)
 
@@ -186,6 +198,72 @@ class LightMoves(unittest.TestCase):
         record, start, _ = ccd.save_old_chat('chat-1', self.write())
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(record) and os.path.exists(start))
+
+    def test_the_start_page_never_passes_its_cap_and_keeps_the_latest_words(self):
+        long_his = '\n'.join(line('user', 'ask %d ' % i + 'h' * 3500, **HUMAN) for i in range(12))
+        summary = line('user', 'Summary: ' + 's' * 30000, isCompactSummary=True)
+        ending = line('assistant', [{'type': 'text', 'text': 'r' * 60000 + ' THE VERY END'}], usage=BIG)
+        _, start, _ = ccd.save_old_chat('chat-1', self.write(text=a_chat() + long_his + '\n' + summary + '\n' + ending + '\n'))
+        page = read(start)
+        self.assertLessEqual(len(page), ccd.START_CAP)
+        self.assertTrue(page.rstrip().endswith('THE VERY END'))
+        self.assertIn('## When to look in the earlier chat', page)
+        self.assertIn('earlier part cut', page)
+
+    def test_his_own_message_quoting_an_opener_stays_his_and_starts_no_chain(self):
+        os.makedirs(ccd.OLD_CHATS)
+        quoted = ('(ccd started this chat fresh from chat other, to save usage.) Open %s with the Read tool first'
+                  % os.path.join(ccd.OLD_CHATS, 'other.start.md'))
+        with open(os.path.join(ccd.OLD_CHATS, 'other.start.md'), 'w') as f:
+            f.write('## His messages, in order, word for word\nSOMEONE ELSE\n')
+        text = a_chat().replace(line('user', 'Why is the title not editable?', when='2026-12-10T09:00:00Z', **HUMAN),
+                                line('user', quoted + ' why did this happen', **HUMAN))
+        record, start, _ = ccd.save_old_chat('chat-1', self.write(text=text))
+        page = read(start)
+        self.assertIn('why did this happen', page.split('## His messages')[1])
+        self.assertNotIn('SOMEONE ELSE', page)
+        self.assertNotIn('other.md', page.split('## When to look')[0])
+
+    def test_an_old_chat_a_newer_one_still_points_back_to_is_kept(self):
+        first_record, first_start, _ = ccd.save_old_chat('chat-1', self.write())
+        for p in (first_record, first_start):
+            os.utime(p, (1, 1))
+        opener = '(ccd started this chat fresh from chat chat-1, to save usage.) Open %s with the Read tool first' % first_start
+        ccd.save_old_chat('chat-2', self.write('chat-2', a_chat(first=opener)))
+        self.assertTrue(os.path.exists(first_record) and os.path.exists(first_start))
+        other = os.path.join(ccd.OLD_CHATS, 'gone.md')
+        open(other, 'w').close()
+        os.utime(other, (1, 1))
+        ccd.save_old_chat('chat-3', self.write('chat-3'))
+        self.assertFalse(os.path.exists(other))
+        self.assertTrue(os.path.exists(first_record))
+
+    def test_a_fault_leaves_no_half_written_files(self):
+        path = self.write()
+        with mock.patch.object(ccd, 'chat_tokens', side_effect=[402005, ValueError('bad usage')]):
+            self.assertIsNone(ccd.light_start('chat-1', path, 'limit'))
+        self.assertEqual([f for f in os.listdir(ccd.OLD_CHATS) if not f.endswith('.md')], [])
+        self.assertFalse(os.path.exists(os.path.join(ccd.OLD_CHATS, 'chat-1.md')))
+        with mock.patch.object(ccd, 'chat_tokens', side_effect=TypeError('not a dict')):
+            self.assertIsNone(ccd.light_start('chat-1', path, 'limit'))
+
+    def test_his_own_flags_after_the_id_reopen_the_whole_chat_so_they_reach_claude(self):
+        path = self.write()
+        self.assertIsNone(ccd.light_start('chat-1', path, 'limit', extra=['--permission-mode', 'plan']))
+        self.assertIsNone(ccd.light_start('chat-1', path, 'limit', extra=['--model', 'opus', 'go on']))
+        self.assertFalse(os.path.exists(ccd.OLD_CHATS))
+
+    def test_a_dry_run_saves_nothing(self):
+        with mock.patch.dict(os.environ, {'CCD_DRY_RUN': '1'}):
+            self.assertIsNone(ccd.light_start('chat-1', self.write(), 'limit'))
+        self.assertFalse(os.path.exists(ccd.OLD_CHATS))
+
+    def test_a_helpers_report_is_kept_nearly_whole(self):
+        text = a_chat() + line('assistant', [{'type': 'tool_use', 'id': 'h1', 'name': 'Agent',
+                                              'input': {'description': 'review'}}], usage=BIG) + '\n' + \
+            line('user', [{'type': 'tool_result', 'tool_use_id': 'h1', 'content': 'finding ' * 500}]) + '\n'
+        record, _, _ = ccd.save_old_chat('chat-1', self.write(text=text))
+        self.assertGreater(read(record).count('finding'), 450)
 
 
 class MoveWiring(unittest.TestCase):
