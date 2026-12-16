@@ -394,6 +394,12 @@ class MenuRows(unittest.TestCase):
         got = ccd.rows([row('main', 0.4, 0.6, org='team'), row('second', 0.1, 0.2, org='team')])
         self.assertEqual([r['key'] for r in got], ['main', 'second'])
 
+    def test_two_full_people_in_one_team_stay_two_rows(self):
+        a, b = row('pranav', 0.0, 1.0, org='team'), row('storage', 0.0, 1.0, org='team')
+        a['week_reset'], b['week_reset'] = 1797487200, 1797508800
+        got = ccd.rows([a, b])
+        self.assertEqual([r['key'] for r in got], ['pranav', 'storage'])
+
     def test_rows_do_not_change_the_accounts_they_came_from(self):
         a = row('main', org='team', label='your login')
         ccd.rows([a, row('second', org='team', label='Team')])

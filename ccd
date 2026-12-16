@@ -93,7 +93,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.14.0'
+VERSION = '1.14.1'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -994,10 +994,10 @@ def rows(accts):
     for a in accts:
         if 'five' not in a:
             continue  # did not answer (revoked, switched off, offline): nothing to choose
-        # The keychain login is often the same account as one of the added tokens. Same organisation AND
-        # the same numbers = the same account (a team has one organisation but a limit per person).
-        twin = next((r for r in out if a.get('org') and r.get('org') == a['org'] and r['blocked'] == a['blocked']
-                     and abs(r['five'] - a['five']) < 0.02 and abs(r['week'] - a['week']) < 0.02), None)
+        # The keychain login is often the same account as one of the added tokens: one_account (same organisation,
+        # the same numbers and the same weekly reset). Two people in one team at their limit read the same numbers,
+        # so only the reset tells them apart (16 Dec 2026: Pranav and Storage, both full, showed as one row).
+        twin = next((r for r in out if r['blocked'] == a['blocked'] and one_account(r, a)), None)
         if twin is None:
             out.append(dict(a))
             continue
