@@ -588,6 +588,25 @@ class Disk(unittest.TestCase):
 
 
 class ChatList(Disk):
+    def test_a_restarted_window_uses_the_login_that_hit_the_limit(self):
+        owner = {'type': 'session-owner', 'sessionId': 'aaa', 'via': 'login', 'accountUuid': 'local'}
+        route = {'type': 'api-request-route', 'sessionId': 'aaa', 'provider': 'anthropic', 'credential': 'login'}
+        self.window('aaa', os.getpid())
+        marks = {'CLAUDE_CODE_OWN_RESTART': '42', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR': '7'}
+        with mock.patch.object(ccd, 'account_of', return_value='picked'), \
+             mock.patch.object(ccd, 'env_of', side_effect=lambda pid, key: marks.get(key)), \
+             mock.patch.object(ccd, 'login_field', return_value='local'):
+            for records, expected in [([owner, route], 'main'), ([route], 'picked'),
+                                      ([dict(owner, accountUuid='other'), route], 'picked'),
+                                      ([dict(owner, sessionId='bbb'), route], 'picked'),
+                                      ([owner, dict(route, credential='other')], 'picked'),
+                                      ([owner, route, it_said(), route], 'picked')]:
+                self.chat('aaa', [he_said('go')] + records + [limit_hit(), WAITING])
+                self.assertEqual(ccd.carry_chat('aaa')['account'], expected)
+            self.chat('aaa', [he_said('go'), owner, route, limit_hit()])
+            marks.clear()
+            self.assertEqual(ccd.carry_chat('aaa')['account'], 'picked')
+
     def test_a_chat_that_stopped_at_its_limit_is_marked(self):
         self.chat('aaa', [he_said('make the page'), it_said('working on it'), limit_hit()])
         self.assertTrue(self.found()['aaa']['limited'])
@@ -1214,6 +1233,10 @@ class Processor(unittest.TestCase):
 
 
 class Restart(unittest.TestCase):
+    def test_a_hyphenated_pick_is_distinct_from_the_default_login(self):
+        with mock.patch.object(ccd.subprocess, 'run', return_value=mock.Mock(stdout='claude CCD_ACCOUNT=main-work')):
+            self.assertEqual(ccd.account_of(42), 'main-work')
+
     def test_follow_only_claudes_own_restart_chain(self):
         table = '10 1 t1 /bin/claude\n11 10 t1 /bin/claude\n12 11 t1 /bin/claude\n13 10 t1 /bin/claude\n'
         markers = {11: '10', 12: '11'}
@@ -1248,7 +1271,7 @@ class Watching(unittest.TestCase):
     ULTRA = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3, 'blocked': False}
 
     def rig(self, looks=40, limited=True, stopped_at=1, status='idle', room=None, cpu=None, chat_after=None,
-            stopped_on=None, sid='chat-1', table='', kill=None, why=None):
+            stopped_on=None, sid='chat-1', table='', kill=None, why=None, login=False):
         """Run the watcher beside a pretend chat. `status`, `cpu` (percent of a processor in use now) and `room` may be
         functions of the number of looks so far; `stopped_at` = seconds after the window opened that the chat hit
         its limit. Returns (the move it asked for, signals sent, account checks)."""
@@ -1267,9 +1290,11 @@ class Watching(unittest.TestCase):
                 lim = limited(count['looks'], path)  # depends on WHICH chat is read
             else:
                 lim = val(limited) if chat_after is None or count['room'] == 0 else chat_after
-            return {'id': 'x', 'limited': lim, 'why': why if lim else None, 'when': 1_000_000.0 + stopped_at}
+            return {'id': 'x', 'limited': lim, 'why': why if lim else None, 'when': 1_000_000.0 + stopped_at,
+                    'login_limit': login}
 
         def find_room(account, want=None, avoid=()):
+            count['source'] = account
             count['room'] += 1
             count['avoid'].append(set(avoid))
             return val(room) if room is not None else self.ULTRA
@@ -1290,6 +1315,19 @@ class Watching(unittest.TestCase):
              mock.patch.object(ccd.os, 'kill', side_effect=send):
             ccd.watch(4242, 'team', None, move, clock, stopped_on)
         return move, sent, count
+
+    def test_a_restarted_login_limit_excludes_the_login_from_the_move(self):
+        live = {'sessionId': 'chat', 'status': 'idle'}
+        with mock.patch.object(ccd, 'watched_window', return_value=(5001, live)), \
+             mock.patch.object(ccd, 'env_of', return_value='7'):
+            move, _, count = self.rig(looks=1, login=True)
+            self.assertEqual((count['source'], move['old']), ('main', 'main'))
+            previous = {'main': 999990}
+            _, _, count = self.rig(looks=1, login=True, stopped_on=previous)
+            self.assertEqual(count['avoid'], [{'main', 'team'}])
+            self.assertEqual(set(previous), {'main', 'team'})
+            self.assertEqual(self.rig(looks=1)[0]['old'], 'team')
+        self.assertEqual(self.rig(looks=1, login=True)[0]['old'], 'team')
 
     def test_a_move_targets_the_restarted_chat_and_rechecks_its_pid(self):
         live = {'sessionId': 'chat', 'status': 'idle'}
@@ -1529,7 +1567,7 @@ class Behind(unittest.TestCase):
              mock.patch.object(ccd.os, 'waitpid', side_effect=wait), \
              mock.patch.object(ccd, 'watch', side_effect=fake_watch), mock.patch.object(ccd, 'tidy_terminal', side_effect=gap), \
              mock.patch.object(ccd, 'stopped', return_value=really_stopped), \
-             mock.patch.object(ccd, 'note_move'), \
+             mock.patch.object(ccd, 'note_move') as self.logged, \
              mock.patch.object(ccd.signal, 'signal', side_effect=lambda sig, h: handlers.__setitem__(sig, h)), \
              mock.patch.object(ccd.os, 'kill', side_effect=lambda pid, sig: sent.append((pid, sig))), \
              redirect_stderr(io.StringIO()) as err:
@@ -1593,6 +1631,14 @@ class Behind(unittest.TestCase):
             _, starts, _, _ = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'team'}, None])
         self.assertEqual(starts[1][1]['OTEL_RESOURCE_ATTRIBUTES'],
                          'ccd.account=Udayan%27s%20Ultra%20%28%24200%29,ccd.account_org=org-u')
+
+    def test_a_restarted_login_limit_names_and_remembers_the_actual_source(self):
+        to = {'key': 'team', 'label': 'Team', 'token': 'tok-team', 'five': 0.2, 'week': 0.3}
+        _, starts, _, message = self.stay([signal.SIGTERM, 0], moves=[{'id': 'chat-1', 'to': to, 'old': 'main'}])
+        self.assertIn('your Claude Code login', message)
+        self.assertIn('from your Claude Code login', starts[1][0][-1])
+        self.assertEqual(self.avoided[1], {'main'})
+        self.logged.assert_called_once_with('chat-1', 'main', 'team', light=False)
 
     def test_a_chat_can_move_more_than_once(self):
         a = {'key': 'ultra', 'label': 'Ultra', 'token': 'tok-ultra', 'five': 0.2, 'week': 0.3}

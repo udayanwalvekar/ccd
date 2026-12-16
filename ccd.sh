@@ -847,14 +847,18 @@ def login():
         return None
 
 
-def login_org():
-    """The organisation of Claude Code's login, from its own settings file (known even when the login has expired)."""
+def login_field(key):
     try:
         with open(os.path.expanduser('~/.claude.json')) as f:
-            org = (json.load(f).get('oauthAccount') or {}).get('organizationUuid')
-        return org if isinstance(org, str) and org else None
+            value = (json.load(f).get('oauthAccount') or {}).get(key)
+        return value if isinstance(value, str) and value else None
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def login_org():
+    """The organisation of Claude Code's login, known even when the login has expired."""
+    return login_field('organizationUuid')
 
 
 def settle(accts):
@@ -1229,13 +1233,21 @@ def env_of(pid, name):
                              timeout=3).stdout
     except Exception:
         return None
-    found = re.search(r'(?:^|\s)%s=(\w+)' % re.escape(name), env)
+    found = re.search(r'(?:^|\s)%s=([\w.-]+)' % re.escape(name), env)
     return found.group(1) if found else None
 
 
 def account_of(pid):
     """The account ccd started that window on."""
     return env_of(pid, 'CCD_ACCOUNT')
+
+
+def stopped_account(chat, pid, picked):
+    """Only a restarted pipe launch can lose its login this way."""
+    if (chat.get('login_limit') and picked and picked != 'main' and env_of(pid, 'CLAUDE_CODE_OWN_RESTART')
+            and env_of(pid, 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')):
+        return 'main'
+    return picked
 
 
 def behind_of(pid):
@@ -1277,6 +1289,7 @@ def read_chat(path, any_kind=False, tail=None):
     c = {'id': os.path.basename(path)[:-len('.jsonl')], 'path': path, 'limited': False, 'why': None, 'when': mtime,
          'open': None}
     ai = custom = last = typed = entry = seen = later = None
+    owner = routed = stopped_owner = None
     for raw in lines:
         if not raw.strip():
             continue
@@ -1287,6 +1300,15 @@ def read_chat(path, any_kind=False, tail=None):
         if not isinstance(d, dict):
             continue
         kind = d.get('type')
+        # Claude repeats the owner and route before a reply. A later request can use a different login.
+        if kind in ('user', 'last-prompt', 'session-owner'):
+            owner = routed = None
+            if kind == 'session-owner' and d.get('sessionId') == c['id'] and d.get('via') == 'login':
+                owner = d.get('accountUuid')
+        elif kind == 'api-request-route':
+            routed = owner if (d.get('sessionId') == c['id'] and d.get('provider') == 'anthropic'
+                               and d.get('credential') == 'login') else None
+            owner = None
         if kind == 'ai-title':
             ai = d.get('aiTitle') or ai
         elif kind == 'custom-title':
@@ -1305,14 +1327,19 @@ def read_chat(path, any_kind=False, tail=None):
                 typed = text
         elif d.get('isApiErrorMessage'):
             if d.get('error') in OFF:
+                stopped_owner = routed
                 c['limited'], c['why'], c['when'] = True, 'off', when_of(d) or mtime
             elif d.get('apiError') in LIMITS or (d.get('error') == 'rate_limit'
                                                  and re.search(r'you.ve (hit|reached) your .*limit', text.lower())):
+                stopped_owner = routed
                 c['limited'], c['why'], c['when'] = True, 'limit', when_of(d) or mtime
         elif m.get('model') != '<synthetic>':
             c['limited'] = False  # it answered after the limit: it has carried on since
+        owner = routed = None
     if not c['limited']:
         c['when'] = seen or mtime
+    elif stopped_owner and stopped_owner == login_field('accountUuid'):
+        c['login_limit'] = True
     tidy = lambda t: ' '.join(t.split()) if isinstance(t, str) else None
     c['said'] = tidy(last) or tidy(typed)
     c['title'] = tidy(custom) or tidy(ai) or c['said']
@@ -1502,7 +1529,8 @@ def carry_chat(given):
             sys.exit(130)  # he backed out: start nothing
     chat['open'] = open_chats().get(chat['id'])  # as it is now, not as it was when the list was drawn
     if chat['limited'] and chat['open']:
-        chat['account'] = account_of(chat['open']['pid'])
+        pid = chat['open']['pid']
+        chat['account'] = stopped_account(chat, pid, account_of(pid))
     return chat
 
 
@@ -2204,7 +2232,11 @@ def watch(pid, account, want, move, stop, stopped_on=None):
             if now < retry_at:
                 continue
             avoid = {k for k, at in (stopped_on or {}).items() if time.time() - at < AVOID}
-            to = room_elsewhere(account, want, avoid)
+            source = stopped_account(chat, active, account) if active != pid else account
+            if source != account and source in avoid and account not in avoid:
+                stopped_on[account] = now  # don't cycle through launches that keep falling back to the same login
+                avoid.add(account)
+            to = room_elsewhere(source, want, avoid)
             if to is None:  # nowhere to take it: it stays exactly as it is; look again later. Soon, then less often,
                 if LOOK_PASSING:  # when nothing answered (Wi-Fi gone, the login helper's server down); else RETRY.
                     retry_at = time.time() + QUICK_RETRY[min(quick, len(QUICK_RETRY) - 1)] + random.uniform(0, 5)
@@ -2219,6 +2251,7 @@ def watch(pid, account, want, move, stop, stopped_on=None):
                 continue
             again = check[1]
             if not (again['sessionId'] == sid and again.get('status') == live.get('status') and fresh and fresh['limited']
+                    and fresh.get('login_limit') == chat.get('login_limit')
                     and fresh['when'] >= opened):
                 stamp = None  # it carried on by itself while the accounts were checked
                 continue
@@ -2228,7 +2261,7 @@ def watch(pid, account, want, move, stop, stopped_on=None):
             except OSError:  # it had just gone by itself: nothing is reopened
                 move.clear()
                 return
-            move.update(id=sid, to=to, old=account, why=fresh.get('why'))
+            move.update(id=sid, to=to, old=source, why=fresh.get('why'))
             return
         except Exception:
             continue  # a fault here must never take the chat down
@@ -2383,6 +2416,7 @@ def supervise(args, env, account, want):
         if not to or state['closing']:
             return code
         tidy_terminal(saved)
+        account = move['old']
         off = move.get('why') == 'off'
         print('ccd: %s. Carrying on, on %s (%s).'
               % (('Claude Code is switched off for %s' if off else 'this chat reached its limit on %s')
