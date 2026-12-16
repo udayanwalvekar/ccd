@@ -253,6 +253,19 @@ class Launch(unittest.TestCase):
         self.assertEqual(os.read(fd, 4096), b'')  # the login, nothing after it: the write end is closed
         os.close(fd)
 
+    def test_code_mode_starts_on_the_first_process_only_with_a_private_pipe(self):
+        mode = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, 'settings.json'), 'w') as f:
+                json.dump({'env': {mode: '1'}}, f)
+            base = {'CLAUDE_CONFIG_DIR': home, 'CLAUDE_CODE_OAUTH_TOKEN': 'test'}
+            for extra, expected in [({}, 'retried'), ({mode: '0'}, None), ({mode + '_RESTART': 'other'}, 'other'),
+                                    ({'CLAUDE_CODE_OAUTH_TOKEN': ''}, None)]:
+                env, fd = ccd.by_pipe(dict(base, **extra))
+                if fd is not None:
+                    os.close(fd)
+                self.assertEqual(env.get(mode + '_RESTART'), expected)
+
     def test_the_pipe_never_lands_on_stdin_stdout_or_stderr(self):
         saved = os.dup(0)
         try:
@@ -1200,6 +1213,26 @@ class Processor(unittest.TestCase):
         self.assertRegex(ccd.ps_table(), r'(?m)^\s*%d\s+\d+\s+\d+[.,]\d' % os.getpid())
 
 
+class Restart(unittest.TestCase):
+    def test_follow_only_claudes_own_restart_chain(self):
+        table = '10 1 t1 /bin/claude\n11 10 t1 /bin/claude\n12 11 t1 /bin/claude\n13 10 t1 /bin/claude\n'
+        markers = {11: '10', 12: '11'}
+        live = {'sessionId': 'chat', 'pid': 12, 'kind': 'interactive', 'status': 'idle'}
+        with mock.patch.object(ccd, 'window_of', side_effect=lambda pid: live if pid == 12 else None), \
+             mock.patch.object(ccd.subprocess, 'run', return_value=mock.Mock(stdout=table, returncode=0)), \
+             mock.patch.object(ccd, 'env_of', side_effect=lambda pid, key: markers.get(pid)), \
+             mock.patch.object(ccd, 'running', return_value=True):
+            self.assertEqual(ccd.watched_window(10), (12, live))
+            markers[13] = '10'
+            self.assertIsNone(ccd.watched_window(10))
+            del markers[13]
+            markers[11] = '1'
+            self.assertIsNone(ccd.watched_window(10))
+            markers[11] = '10'
+            live['kind'] = 'bg'
+            self.assertIsNone(ccd.watched_window(10))
+
+
 class Clock:
     """Stands in for time passing beside a chat: each look of the watcher moves it on by one step."""
     def __init__(self, looks):
@@ -1257,6 +1290,18 @@ class Watching(unittest.TestCase):
              mock.patch.object(ccd.os, 'kill', side_effect=send):
             ccd.watch(4242, 'team', None, move, clock, stopped_on)
         return move, sent, count
+
+    def test_a_move_targets_the_restarted_chat_and_rechecks_its_pid(self):
+        live = {'sessionId': 'chat', 'status': 'idle'}
+        with mock.patch.object(ccd, 'watched_window', return_value=(5001, live)):
+            move, sent, _ = self.rig(looks=1)
+            self.assertEqual(sent, [(5001, signal.SIGTERM)])
+            self.assertEqual(move['id'], 'chat')
+        with mock.patch.object(ccd, 'watched_window', side_effect=[(5001, live), (5002, live)]):
+            self.assertEqual(self.rig(looks=1)[:2], ({}, []))
+        for status in ('busy', 'shell'):
+            with mock.patch.object(ccd, 'watched_window', side_effect=[(5001, live), (5001, dict(live, status=status))]):
+                self.assertEqual(self.rig(looks=1)[:2], ({}, []))
 
     def test_a_chat_that_is_working_fine_is_left_alone(self):
         move, sent, count = self.rig(limited=False)
