@@ -4520,6 +4520,8 @@ def main():
     if carry:  # only now, with an account that has room: he is never asked to close a window for nothing
         args = carry_words(chat, args)
     env = dict(os.environ)
+    if env.get('CCD_PLAIN') == '1':  # what the program told ccd is for this start only: a ccd that chat starts later
+        env = {k: v for k, v in env.items() if not k.startswith('CCD_')}  # is his usual one
     if not ok and script:  # a script: never fall back to the usual login, which may be the account that just stopped
         if any('five' in a for a in accts):
             print('ccd: no %saccount has room%s. Nothing started.' % (
@@ -4567,7 +4569,6 @@ def main():
         refresh_later(accts)
         sys.exit(supervise(args, env, env.get('CCD_ACCOUNT', 'main'), want))
     env, _ = by_pipe(env)
-    env.pop('CCD_PLAIN', None)  # for this start only: a ccd that chat starts later is his usual one
     os.execve(CLAUDE, [CLAUDE] + flags_for(args) + args, env)
 
 

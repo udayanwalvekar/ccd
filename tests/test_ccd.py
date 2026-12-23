@@ -202,8 +202,19 @@ class PlainStart(unittest.TestCase):
         self.assertEqual(call.args[1], [ccd.CLAUDE] + self.HIS[2:] + self.LOCKED)
 
     def test_it_holds_for_that_start_only(self):
-        call, code, err = self.start(self.LOCKED, CCD_PLAIN='1')
-        self.assertNotIn('CCD_PLAIN', call.args[2])
+        call, code, err = self.start(self.LOCKED, CCD_PLAIN='1', CCD_SELF_UPDATE='0', CCD_HOME='/x')
+        self.assertEqual([k for k in call.args[2] if k.startswith('CCD_')], ['CCD_ACCOUNT'])
+        call, code, err = self.start(self.LOCKED, CCD_SELF_UPDATE='0')
+        self.assertEqual(call.args[2]['CCD_SELF_UPDATE'], '0')  # without it, nothing is taken out
+
+    def test_it_holds_for_that_start_only_in_a_watched_chat_too(self):
+        with mock.patch.object(ccd, 'supervise', return_value=0) as sup, mock.patch.object(ccd, 'auto_on', return_value=True), \
+             mock.patch.object(ccd, 'accounts', return_value=[acct('a', 200)]), mock.patch.object(ccd, 'ping', side_effect=lambda a: a), \
+             mock.patch.object(ccd, 'refresh_later'), mock.patch.object(sys, 'argv', ['ccd', 'fix it']), \
+             mock.patch.dict(os.environ, {'CCD_PLAIN': '1'}), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ccd.main()
+        self.assertNotIn('CCD_PLAIN', sup.call_args.args[1])
 
 
 class PlanFilter(unittest.TestCase):

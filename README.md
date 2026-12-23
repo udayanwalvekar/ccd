@@ -111,7 +111,7 @@ For the rare time I want to move a chat by hand, there's `ccdr` (r = resume): pi
 
 A script can run `ccd -p "..."` like `claude -p`. It starts on the account ccd would pick, but nothing moves it if it stops at a limit. To try again on another account, set `CCD_SKIP` (empty the first time). ccd then prints which account it used, as `ccd-account=<name>` on stderr. If the call stops at a limit, run it again with `CCD_SKIP=<that name>` (comma-separated as they add up). Those accounts are passed over. With `CCD_SKIP` set, ccd never falls back to your usual login: if no account has room it starts nothing and exits with code 75, and if it can't check any account it exits with code 1.
 
-Making a tool that starts Claude with safety settings of its own? Set `CCD_PLAIN=1` too (since 1.15.0). Claude then starts with your tool's words only, and nothing from the person's `claude_args`. Your tool never sees a login: ccd hands it straight to Claude. Ask `ccd version` first, and carry on without ccd if it isn't there, is older, or prints no `ccd-account=` line.
+Making a tool that starts Claude with safety settings of its own? Set `CCD_PLAIN=1` too (since 1.15.0). Claude then starts with your tool's words only, and nothing from the person's `claude_args`. Your tool never sees a login: ccd hands it straight to Claude. Run `ccd version` first, and do without ccd if it isn't there or is older. After a start, no `ccd-account=` line on stderr means ccd started nothing: exit code 75 is no account with room, anything else is that it couldn't check one.
 
 ## How the move works
 
