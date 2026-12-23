@@ -90,6 +90,8 @@ Scripts: `ccd -p ...` started by a script is never watched. Set CCD_SKIP (empty 
 account it picked (`ccd-account=<key>` on stderr); if that call stops at a limit, start it again with CCD_SKIP=<key>
 (comma-separated as they add up): those accounts are passed over (never even checked). With CCD_SKIP set ccd never
 falls back to your usual login: no account with room = exit 75, no account it could check = exit 1.
+Another program that starts Claude through ccd with safety settings of its own (Telepathy's locked answers) also sets
+CCD_PLAIN=1 (since 1.15.0): claude then starts with that program's words and nothing from your "claude_args".
 Settings: ~/.config/ccd/config.json ("claude_args": the words every chat starts with, [] for Claude Code's own
 permission prompts; "skip_folders": start folders whose chats ccdr leaves out of its list; "login_pipe": false hands
 a chat its token in its environment, as before 1.10.0; "light_moves": false reopens a moved chat whole, however long).
@@ -141,7 +143,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.14.1'
+VERSION = '1.15.0'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -252,7 +254,10 @@ FLAGS = claude_flags(settings())
 
 def flags_for(args):
     """FLAGS, without their permission words when his own words already choose how claude asks (a script that
-    starts a read-only reviewer in plan mode stays in plan mode)."""
+    starts a read-only reviewer in plan mode stays in plan mode). None of them with CCD_PLAIN=1: the program that
+    started ccd locks claude down with words of its own, and one of his (a tool, a folder, a prompt) would open it."""
+    if os.environ.get('CCD_PLAIN') == '1':
+        return []
     own = args[:args.index('--')] if '--' in args else args
     if not any(isinstance(w, str) and w.partition('=')[0] in CLAUDE_MODES for w in own):
         return FLAGS
@@ -4610,6 +4615,7 @@ def main():
         refresh_later(accts)
         sys.exit(supervise(args, env, env.get('CCD_ACCOUNT', 'main'), want))
     env, _ = by_pipe(env)
+    env.pop('CCD_PLAIN', None)  # for this start only: a ccd that chat starts later is his usual one
     os.execve(CLAUDE, [CLAUDE] + flags_for(args) + args, env)
 
 
