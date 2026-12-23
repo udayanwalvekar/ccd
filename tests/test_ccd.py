@@ -177,6 +177,46 @@ class ScriptSkip(unittest.TestCase):
         self.assertNotIn('ccd-account=', err)
 
 
+class PlainStart(unittest.TestCase):
+    """CCD_PLAIN=1: another program's locked start gets an account from ccd and none of the person's own words."""
+    LOCKED = ['-p', '--tools', '', '--permission-mode', 'dontAsk']
+    HIS = ['--permission-mode', 'bypassPermissions', '--add-dir', '/his', '--append-system-prompt', 'his words']
+
+    def start(self, args, **env):
+        with mock.patch.object(ccd, 'FLAGS', self.HIS), mock.patch.dict(os.environ, dict({'CCD_SKIP': ''}, **env)):
+            return run(args, [acct('a', 200)])
+
+    def test_only_the_programs_words_reach_claude(self):
+        call, code, err = self.start(self.LOCKED, CCD_PLAIN='1')
+        self.assertEqual(call.args[1], [ccd.CLAUDE] + self.LOCKED)
+        self.assertIn('ccd-account=a', err)
+
+    def test_no_permission_words_are_added_when_the_program_has_none(self):
+        call, code, err = self.start(['-p', 'hi'], CCD_PLAIN='1')
+        self.assertEqual(call.args[1], [ccd.CLAUDE, '-p', 'hi'])
+
+    def test_without_it_his_words_are_there_as_before(self):
+        call, code, err = self.start(self.LOCKED)
+        self.assertEqual(call.args[1], [ccd.CLAUDE] + self.HIS[2:] + self.LOCKED)
+        call, code, err = self.start(self.LOCKED, CCD_PLAIN='')
+        self.assertEqual(call.args[1], [ccd.CLAUDE] + self.HIS[2:] + self.LOCKED)
+
+    def test_it_holds_for_that_start_only(self):
+        call, code, err = self.start(self.LOCKED, CCD_PLAIN='1', CCD_SELF_UPDATE='0', CCD_HOME='/x')
+        self.assertEqual([k for k in call.args[2] if k.startswith('CCD_')], ['CCD_ACCOUNT'])
+        call, code, err = self.start(self.LOCKED, CCD_SELF_UPDATE='0')
+        self.assertEqual(call.args[2]['CCD_SELF_UPDATE'], '0')  # without it, nothing is taken out
+
+    def test_it_holds_for_that_start_only_in_a_watched_chat_too(self):
+        with mock.patch.object(ccd, 'supervise', return_value=0) as sup, mock.patch.object(ccd, 'auto_on', return_value=True), \
+             mock.patch.object(ccd, 'accounts', return_value=[acct('a', 200)]), mock.patch.object(ccd, 'ping', side_effect=lambda a: a), \
+             mock.patch.object(ccd, 'refresh_later'), mock.patch.object(sys, 'argv', ['ccd', 'fix it']), \
+             mock.patch.dict(os.environ, {'CCD_PLAIN': '1'}), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ccd.main()
+        self.assertNotIn('CCD_PLAIN', sup.call_args.args[1])
+
+
 class PlanFilter(unittest.TestCase):
     MIX = [acct('team100', 100, five=0.05), acct('a200', 200, five=0.70), acct('b200', 200, five=0.10, week=0.30)]
 
