@@ -42,7 +42,7 @@ Usage is wasted when an account's week resets with usage still left on it. But s
 
 Anything else you type goes straight to Claude Code, like `ccd --model opus` (except `--help` and `--version`, which ccd answers itself). A chat started that way won't move by itself, unless your words only pick the chat and give it a first message: `ccd --resume <id> "carry on"`, `ccd -c` and `ccd "fix the tests"` still move, because a move reopens the chat by its id. If your own words choose how Claude asks (`--permission-mode plan`), ccd leaves its permission mode out of that chat.
 
-Want the permission prompts back? Open `~/.config/ccd/config.json` and add this line next to what's already there. Don't replace the file: your accounts are in it.
+Want the permission prompts back? Open `~/.config/ccd/config.json` and add this line next to what's already there. Don't replace the file: your accounts are in it. If you slip (a stray comma), ccd says which line, asks before every action until you fix it, and never saves over the file.
 
 ```json
 "claude_args": []
