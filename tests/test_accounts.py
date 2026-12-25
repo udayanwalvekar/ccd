@@ -303,6 +303,13 @@ class Primary(Clean):
             self.assertIn('Nothing changed', str(stopped.exception))
         with self.assertRaises(SystemExit):  # the file broke while the sign-in was open
             ccd.save_settings({'accounts': []})
+        put = mock.Mock()
+        with mock.patch.object(ccd, 'token_put', put), mock.patch.object(ccd, 'ping', asked):
+            for start in (lambda: ccd.keep(OTHER, 'Home', None), lambda: ccd.add_here(mock.Mock()),  # `ccd setup`
+                          lambda: ccd.cx_add_here(mock.Mock())):
+                self.assertRaises(SystemExit, start)
+        put.assert_not_called()  # no login is stored for an account that can't be saved
+        asked.assert_not_called()
         self.assertEqual(open(ccd.CONFIG).read(), slip)
         with open(ccd.CONFIG, 'w') as f:  # fixed: everything is as it was
             f.write(good)
@@ -319,7 +326,14 @@ class Primary(Clean):
                               "g = runpy.run_path(%r, run_name='ccd'); print(g['FLAGS']); g['main']()" % ccd_path],
                              capture_output=True, text=True, env=dict(os.environ))
         self.assertIn('[]', out.stdout)
-        self.assertIn('not used until you fix it', out.stderr)
+        self.assertIn('Until you fix it', out.stderr)
+        self.assertEqual(ccd.codex_flags(ccd.settings(), ['exec', 'hi']), [])  # Codex too
+        with open(ccd.CONFIG, 'w') as f:  # valid JSON, but the list lost its [ ]: saving would drop the account
+            json.dump({'accounts': {'key': 'work', 'label': 'Work'}}, f)
+        self.assertIn('"accounts" has to be a list', ccd.settings_fault())
+        with open(ccd.CONFIG, 'w') as f:
+            f.write('\n')
+        self.assertIsNone(ccd.settings_fault())  # empty: nothing in it to lose
         os.remove(ccd.CONFIG)
         self.assertIsNone(ccd.settings_fault())  # no file yet is a first start, not a fault
 

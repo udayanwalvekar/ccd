@@ -182,30 +182,36 @@ def find_claude():
     return os.path.expanduser('~/.local/bin/claude')
 
 
-def settings():
+def read_settings():
+    """(the settings, None), or ({}, what is wrong with the file): people edit it by hand. Nothing may be saved over
+    a file that doesn't read: that would wipe every account and setting in it. No file, or an empty one, is a first
+    start, not a fault."""
     try:
         with open(CONFIG) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def settings_fault():
-    """What is wrong with a settings file that is there but doesn't read (people edit it by hand), else None.
-    settings() is then empty, so nothing may be saved over it: that would wipe every account and setting in it."""
-    try:
-        with open(CONFIG) as f:
-            if isinstance(json.load(f), dict):
-                return None
-            why = 'it is not a list of settings in { }'
+            text = f.read()
+        d = json.loads(text) if text.strip() else {}
+        if not isinstance(d, dict):
+            why = 'it has to be one { } with the settings inside'
+        else:
+            why = next(('"%s" has to be a list of accounts, [ { } ]' % k for k in ('accounts', 'codex_accounts')
+                        if d.get(k) and not (isinstance(d[k], list) and all(isinstance(a, dict) for a in d[k]))), None)
+            if not why:
+                return d, None
     except FileNotFoundError:
-        return None
+        return {}, None
     except json.JSONDecodeError as e:
         why = 'line %d: %s' % (e.lineno, e.msg)
     except (OSError, ValueError) as e:
         why = getattr(e, 'strerror', None) or 'it is not plain text'
-    return '%s does not read as settings (%s)' % (CONFIG, why)
+    return {}, '%s does not read as settings (%s)' % (CONFIG, why)
+
+
+def settings():
+    return read_settings()[0]
+
+
+def settings_fault():
+    return read_settings()[1]
 
 
 def need_settings(me='ccd'):
@@ -2735,6 +2741,7 @@ def figures(a):
 
 def keep(token, label, plan):
     """Test the token, then keep it. Returns (account, None) or (None, why not)."""
+    need_settings()  # before the login is stored
     got = ping({'key': 'new', 'label': label, 'token': token})
     if 'five' not in got:
         return None, got.get('error') or 'no answer'
@@ -2800,6 +2807,7 @@ def cmd_add(args):
 
 
 def add_here(ask, name='', plan=None):
+    need_settings()  # `ccd setup` comes here too: before the sign-in, not after it
     teal, dim, warm = colour(STOPS[0]), '2', colour((251, 191, 36))
     ask.say([[], [('  ✦  ', teal), ('Add a Claude account', '1')],
              [('     A page opens in your browser. Sign in there with the account you', dim)],
@@ -3533,6 +3541,8 @@ def codex_flags(d, words):
     own words already choose an approval or sandbox mode."""
     own = words[:words.index('--')] if '--' in words else words
     if any(w.partition('=')[0] in CODEX_MODES for w in own):
+        return []
+    if settings_fault():  # unread, they may say to ask first: so Codex asks
         return []
     flags = d.get('codex_args', CODEX_SKIP_PROMPTS)
     return [w for w in flags if isinstance(w, str)] if isinstance(flags, list) else list(CODEX_SKIP_PROMPTS)
@@ -4410,6 +4420,7 @@ def cmd_cx_add(args):
 
 
 def cx_add_here(ask, name=''):
+    need_settings('cx')
     teal, dim, warm = colour(STOPS[0]), '2', colour((251, 191, 36))
     ask.say([[], [('  ✦  ', teal), ('Add a Codex account', '1')],
              [('     Codex keeps each login in a folder of its own. cx makes one for this', dim)],
@@ -4482,8 +4493,8 @@ def main():
     called = os.path.basename(sys.argv[0]) if sys.argv else ''
     cx = called in ('cx', 'cxm', 'cxr')
     if args[:1] not in (['add'], ['remove'], ['primary']) and settings_fault():  # (those stop, and say it themselves)
-        say_once('%s: %s, so your added accounts and settings are not used until you fix it' % (
-            'cx' if cx else 'ccd', settings_fault()))
+        say_once('%s: %s. Until you fix it, your added accounts and settings are not used, and %s asks before it acts' % (
+            'cx' if cx else 'ccd', settings_fault(), 'Codex' if cx else 'Claude'))
     if cx:  # the same program for Codex
         if args[:1] and args[0] in CX_COMMANDS:
             sys.exit(CX_COMMANDS[args[0]](args[1:]) or 0)
