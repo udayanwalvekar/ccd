@@ -143,7 +143,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.15.0'
+VERSION = '1.15.1'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -182,16 +182,47 @@ def find_claude():
     return os.path.expanduser('~/.local/bin/claude')
 
 
-def settings():
+def read_settings():
+    """(the settings, None), or ({}, what is wrong with the file): people edit it by hand. Nothing may be saved over
+    a file that doesn't read: that would wipe every account and setting in it. No file, or an empty one, is a first
+    start, not a fault."""
     try:
         with open(CONFIG) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+            text = f.read()
+        d = json.loads(text) if text.strip() else {}
+        if not isinstance(d, dict):
+            why = 'it has to be one { } with the settings inside'
+        else:
+            why = next(('"%s" has to be a list of accounts, [ { } ]' % k for k in ('accounts', 'codex_accounts')
+                        if d.get(k) and not (isinstance(d[k], list) and all(isinstance(a, dict) for a in d[k]))), None)
+            if not why:
+                return d, None
+    except FileNotFoundError:
+        return {}, None
+    except json.JSONDecodeError as e:
+        why = 'line %d: %s' % (e.lineno, e.msg)
+    except (OSError, ValueError) as e:
+        why = getattr(e, 'strerror', None) or 'it is not plain text'
+    return {}, '%s does not read as settings (%s)' % (CONFIG, why)
+
+
+def settings():
+    return read_settings()[0]
+
+
+def settings_fault():
+    return read_settings()[1]
+
+
+def need_settings(me='ccd'):
+    """Before anything that saves settings: stop if the file there doesn't read."""
+    fault = settings_fault()
+    if fault:
+        sys.exit('%s: %s; fix it first. Nothing changed.' % (me, fault))
 
 
 def save_settings(d):
+    need_settings()  # it may have been broken since the command started
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     tmp = '%s.%d.%d.tmp' % (CONFIG, os.getpid(), threading.get_ident())  # its own file: two ccds saving at once never
     #                                                                   write into one half-written file
@@ -249,7 +280,7 @@ def claude_flags(d):
     return [w for w in words if isinstance(w, str)] if isinstance(words, list) else list(SKIP_PROMPTS)
 
 
-FLAGS = claude_flags(settings())
+FLAGS = [] if settings_fault() else claude_flags(settings())  # unread, they may say to ask first: so claude asks
 
 
 def flags_for(args):
@@ -2710,6 +2741,7 @@ def figures(a):
 
 def keep(token, label, plan):
     """Test the token, then keep it. Returns (account, None) or (None, why not)."""
+    need_settings()  # before the login is stored
     got = ping({'key': 'new', 'label': label, 'token': token})
     if 'five' not in got:
         return None, got.get('error') or 'no answer'
@@ -2735,6 +2767,7 @@ def keep(token, label, plan):
 
 def cmd_add(args):
     """`ccd add [name]`: add another of your Claude accounts."""
+    need_settings()  # before the sign-in, not after it
     plan = None
     words = []
     for w in args:
@@ -2774,6 +2807,7 @@ def cmd_add(args):
 
 
 def add_here(ask, name='', plan=None):
+    need_settings()  # `ccd setup` comes here too: before the sign-in, not after it
     teal, dim, warm = colour(STOPS[0]), '2', colour((251, 191, 36))
     ask.say([[], [('  ✦  ', teal), ('Add a Claude account', '1')],
              [('     A page opens in your browser. Sign in there with the account you', dim)],
@@ -2895,6 +2929,7 @@ def cmd_accounts(args):
 
 def cmd_remove(args):
     """`ccd remove <name>`: forget an account added with `ccd add` (its token leaves the Keychain)."""
+    need_settings()
     name = ' '.join(args).strip()
     mine = added()
     hit = [a for a in mine if name and (a[0] == name or name.lower() in (a[1].lower(), named(a[1], a[2]).lower()))]
@@ -2928,14 +2963,7 @@ def cmd_primary(args):
     called = lambda key: 'your Claude Code login' if key == 'main' else next(
         (named(l, p) for k, l, p in mine if k == key), key)
     choices = ', '.join([named(l, p) for _, l, p in mine] + ['login (your usual Claude Code login)'])
-    try:  # a settings file that doesn't read: saving over it would wipe the accounts
-        with open(CONFIG) as f:
-            if not isinstance(json.load(f), dict):
-                raise ValueError
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError):
-        sys.exit('ccd: %s does not read as settings; fix it first. Nothing changed.' % CONFIG)
+    need_settings()
     d = settings()
     if not name:
         first = primary()
@@ -3513,6 +3541,8 @@ def codex_flags(d, words):
     own words already choose an approval or sandbox mode."""
     own = words[:words.index('--')] if '--' in words else words
     if any(w.partition('=')[0] in CODEX_MODES for w in own):
+        return []
+    if settings_fault():  # unread, they may say to ask first: so Codex asks
         return []
     flags = d.get('codex_args', CODEX_SKIP_PROMPTS)
     return [w for w in flags if isinstance(w, str)] if isinstance(flags, list) else list(CODEX_SKIP_PROMPTS)
@@ -4362,6 +4392,7 @@ def codex_login(home):
 def cmd_cx_add(args):
     """`cx add [name]`: add another of your Codex accounts, in a folder of its own (~/.codex-<name>). A folder
     of that name that is already signed in is used as it is."""
+    need_settings('cx')
     if not CODEX:
         sys.exit('cx add: Codex is not installed: https://developers.openai.com/codex/cli')
     name = ' '.join(args).strip()
@@ -4389,6 +4420,7 @@ def cmd_cx_add(args):
 
 
 def cx_add_here(ask, name=''):
+    need_settings('cx')
     teal, dim, warm = colour(STOPS[0]), '2', colour((251, 191, 36))
     ask.say([[], [('  ✦  ', teal), ('Add a Codex account', '1')],
              [('     Codex keeps each login in a folder of its own. cx makes one for this', dim)],
@@ -4426,6 +4458,7 @@ def cmd_cx_accounts(args):
 
 def cmd_cx_remove(args):
     """`cx remove <name>`: forget a Codex account added with `cx add`. Its folder, with its chats, stays."""
+    need_settings('cx')
     name = ' '.join(args).strip()
     if name.lower() in ('main', 'your codex login'):
         sys.exit('cx: that is your usual Codex login. To sign out of it, run: codex logout')
@@ -4458,7 +4491,11 @@ CX_COMMANDS = {'add': cmd_cx_add, 'accounts': cmd_cx_accounts, 'usage': cmd_cx_a
 def main():
     args = sys.argv[1:]
     called = os.path.basename(sys.argv[0]) if sys.argv else ''
-    if called in ('cx', 'cxm', 'cxr'):  # the same program for Codex
+    cx = called in ('cx', 'cxm', 'cxr')
+    if args[:1] not in (['add'], ['remove'], ['primary']) and settings_fault():  # (those stop, and say it themselves)
+        say_once('%s: %s. Until you fix it, your added accounts and settings are not used, and %s asks before it acts' % (
+            'cx' if cx else 'ccd', settings_fault(), 'Codex' if cx else 'Claude'))
+    if cx:  # the same program for Codex
         if args[:1] and args[0] in CX_COMMANDS:
             sys.exit(CX_COMMANDS[args[0]](args[1:]) or 0)
         self_update()  # a Codex chat start checks for a newer ccd too

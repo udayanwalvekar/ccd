@@ -12,7 +12,8 @@ SANDBOX = tempfile.mkdtemp(prefix='ccd-test-')
 os.environ['CCD_HOME'] = os.path.join(SANDBOX, 'config')  # before loading: where settings and tokens go
 os.environ['CCD_TOKEN_STORE'] = 'file'
 os.environ['CCD_SELF_UPDATE'] = '0'  # never a real background update from a test; the SelfUpdate tests switch it on
-_loader = SourceFileLoader('ccd_accounts', os.path.join(os.path.dirname(__file__), '..', 'ccd'))
+ccd_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'ccd')
+_loader = SourceFileLoader('ccd_accounts', ccd_path)
 ccd = module_from_spec(spec_from_loader('ccd_accounts', _loader))
 _loader.exec_module(ccd)
 ccd.FRESH = 0  # every start checks, as before 1.11.0 (the usage cache has its own tests: test_ccd UsageCache)
@@ -284,6 +285,57 @@ class Primary(Clean):
         self.assertNotEqual(code, 0)
         self.assertIn('Nothing changed', said)
         self.assertEqual(open(ccd.CONFIG).read(), '{"accounts": [oops')
+
+    def test_nothing_is_saved_over_a_settings_file_that_does_not_read(self):
+        self.add(TOKEN, 'Work')
+        good = open(ccd.CONFIG).read()
+        slip = good.replace('"accounts"', '"claude_args": "none",, "accounts"')
+        with open(ccd.CONFIG, 'w') as f:
+            f.write(slip)
+        asked = mock.Mock(side_effect=answering(org='org-b'))
+        code, said = self.add(OTHER, 'Home', ping=asked)
+        self.assertIn('fix it first. Nothing changed', said)
+        self.assertIn('line 2', said)
+        asked.assert_not_called()  # stopped before the sign-in, not after it
+        for command in (ccd.cmd_remove, ccd.cmd_primary, ccd.cmd_cx_add, ccd.cmd_cx_remove):
+            with self.assertRaises(SystemExit) as stopped:
+                command(['Work'])
+            self.assertIn('Nothing changed', str(stopped.exception))
+        with self.assertRaises(SystemExit):  # the file broke while the sign-in was open
+            ccd.save_settings({'accounts': []})
+        put = mock.Mock()
+        with mock.patch.object(ccd, 'token_put', put), mock.patch.object(ccd, 'ping', asked):
+            for start in (lambda: ccd.keep(OTHER, 'Home', None), lambda: ccd.add_here(mock.Mock()),  # `ccd setup`
+                          lambda: ccd.cx_add_here(mock.Mock())):
+                self.assertRaises(SystemExit, start)
+        put.assert_not_called()  # no login is stored for an account that can't be saved
+        asked.assert_not_called()
+        self.assertEqual(open(ccd.CONFIG).read(), slip)
+        with open(ccd.CONFIG, 'w') as f:  # fixed: everything is as it was
+            f.write(good)
+        self.assertEqual([l for _, l, _ in ccd.added()], ['Work'])
+        self.assertNotIn('nothing', self.add(OTHER, 'Home', ping=answering(org='org-b', by_token={
+            TOKEN: (.1, .2, 'org-a'), OTHER: (.5, .6, 'org-b')}))[1].lower())
+
+    def test_a_start_says_when_the_settings_do_not_read_and_lets_claude_ask(self):
+        import subprocess
+        os.makedirs(ccd.HOME, exist_ok=True)
+        with open(ccd.CONFIG, 'w') as f:
+            f.write('{"claude_args": [],}')
+        out = subprocess.run([sys.executable, '-I', '-c', "import runpy, sys; sys.argv = ['ccd', 'version']; "
+                              "g = runpy.run_path(%r, run_name='ccd'); print(g['FLAGS']); g['main']()" % ccd_path],
+                             capture_output=True, text=True, env=dict(os.environ))
+        self.assertIn('[]', out.stdout)
+        self.assertIn('Until you fix it', out.stderr)
+        self.assertEqual(ccd.codex_flags(ccd.settings(), ['exec', 'hi']), [])  # Codex too
+        with open(ccd.CONFIG, 'w') as f:  # valid JSON, but the list lost its [ ]: saving would drop the account
+            json.dump({'accounts': {'key': 'work', 'label': 'Work'}}, f)
+        self.assertIn('"accounts" has to be a list', ccd.settings_fault())
+        with open(ccd.CONFIG, 'w') as f:
+            f.write('\n')
+        self.assertIsNone(ccd.settings_fault())  # empty: nothing in it to lose
+        os.remove(ccd.CONFIG)
+        self.assertIsNone(ccd.settings_fault())  # no file yet is a first start, not a fault
 
     def test_the_setting_keeps_the_accounts(self):
         self.add(TOKEN, 'Work')
