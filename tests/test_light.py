@@ -367,6 +367,8 @@ class Goals(LightMovesCase):
         went_on = line('assistant', [{'type': 'text', 'text': 'on again'}])
         msg = self.start(a_chat() + running + off + '\n' + went_on + '\n' + cleared)
         self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # he cleared it himself, later
+        msg = self.start(a_chat() + running + off + '\n' + cleared + went_on + '\n')
+        self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # the chat went on without it
 
     def test_a_home_folder_with_a_space_in_its_name_keeps_the_note_and_the_chain_right(self):
         with mock.patch.object(ccd, 'OLD_CHATS', os.path.join(self.dir, 'my mac', 'old-chats')):

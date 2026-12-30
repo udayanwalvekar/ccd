@@ -1798,7 +1798,7 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
     his, tail, files, names, titles = [], [], [], {}, {}
     summary = todos = earlier_start = cwd = goal = None
     first = last = None
-    off = False  # the last line said the account was switched off: Claude Code then clears the goal by itself
+    off = cleared = False  # off: the last line said the account was switched off: Claude Code then clears the goal by itself
     tail_len = 0
     opening = True  # the chat's first user line may be the opener of a fresh start (it began from a start page)
 
@@ -1830,7 +1830,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
             if d['type'] == 'attachment':  # only his words typed while Claude was busy, and his goal
                 a = goal_line(d)
                 if a:
-                    if not (off and a.get('met') and a.get('sentinel')):
+                    cleared = bool(off and a.get('met') and a.get('sentinel'))
+                    if not cleared:
                         goal = None if a.get('met') or a.get('failed') else a['condition']
                     continue
                 said = his_words(d, m)
@@ -1841,6 +1842,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                     keep(piece)
                 continue
             off = d['type'] == 'assistant' and bool(d.get('isApiErrorMessage')) and d.get('error') in OFF
+            if cleared and d['type'] == 'assistant' and not d.get('isApiErrorMessage') and m.get('model') != '<synthetic>':
+                goal, cleared = None, False  # Claude has answered since: the chat went on without the goal
             cwd = cwd or d.get('cwd')
             first, last = first or clock(d), clock(d) or last
             content = m.get('content')
