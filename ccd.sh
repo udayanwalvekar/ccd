@@ -1354,7 +1354,11 @@ def read_chat(path, any_kind=False, tail=None):
                 goal = goal or goal_line(json.loads(raw)).get('condition')
             except ValueError:  # the last piece ends mid-line
                 pass
-        c['title'] = tidy(goal_apart(goal)[0]) if goal else None
+        if goal:
+            try:
+                c['title'] = tidy(his_goal(goal))
+            except OSError:  # its start page is gone
+                c['title'] = tidy(goal_apart(goal)[0])
     began = re.search(rb'"cwd":"((?:[^"\\]|\\.)*)"', head)  # the folder it began in; later lines follow its `cd`s
     try:
         c['cwd'] = json.loads(b'"' + began.group(1) + b'"') if began else later
@@ -1728,7 +1732,7 @@ def goal_apart(text):
 
 def page_goal(start):
     """The goal that was running, from a start page, or None."""
-    with open(start) as f:  # only ccd's own part of the page: a summary or a message further down may quote one
+    with open(start, newline='') as f:  # only ccd's own part of the page: a summary or a message further down may quote one
         top = re.split(r'^## (?:Where things stood at the last|His messages, in order)', f.read(), maxsplit=1, flags=re.M)[0]
     goal = []
     for l in top.partition('\n' + GOAL_HEAD + '\n')[2].split('\n'):
@@ -1736,6 +1740,14 @@ def page_goal(start):
             break
         goal.append(l[2:])
     return '\n'.join(goal) or None
+
+
+def his_goal(condition):
+    """His goal, from one that may hold ccd's opener, or only point to the start page (then read from there)."""
+    goal, opener = goal_apart(condition)
+    if goal == GOAL_ON_PAGE and opener:
+        return page_goal(OPENER.match(opener).group(1))
+    return goal.strip()
 
 
 def with_goal(goal, msg):
@@ -1879,10 +1891,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
     if first is None:
         return None
     if goal:
-        goal = goal_apart(goal)[0].strip()
-        if goal == GOAL_ON_PAGE and earlier_start:
-            goal = page_goal(earlier_start)
-    title = titles.get('custom-title') or titles.get('ai-title') or (his[0][his[0].find(']') + 2:] if his else sid)
+        goal = his_goal(goal)
+    title = titles.get('custom-title') or titles.get('ai-title') or (his[0][his[0].find(']') + 2:] if his else goal or sid)
     title = ' '.join(str(title).split())[:80]
     size = chat_tokens(path)
     earlier, his_before = [], ''

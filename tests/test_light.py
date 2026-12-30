@@ -321,11 +321,12 @@ class Goals(LightMovesCase):
         for n in ('chat-2', 'chat-3'):
             self.assertTrue(msg.startswith('/goal ' + ccd.GOAL_ON_PAGE + '\n\n'))
             self.assertLessEqual(len(msg) - len('/goal '), ccd.GOAL_MAX)
+            self.assertEqual(ccd.read_chat(self.write('listed', goal_chat(msg).split('{"type":"ai-title"')[0]))['title'], long)
             msg = self.start(goal_chat(msg), n, said=self.MOVED)
             self.assertIn(long, read(os.path.join(ccd.OLD_CHATS, n + '.start.md')))
 
     def test_a_goal_with_headings_and_empty_lines_comes_back_whole(self):
-        his = 'do it\n\n## His messages, in order\n> and ship it'
+        his = 'do it\n\n## His messages, in order\n> and\rship it'
         self.assertTrue(self.start(a_chat() + goal(his, sentinel=True)).startswith('/goal ' + his + '\n\n(' + ccd.LIGHT_MARK))
 
     def test_a_chat_begun_with_a_goal_is_in_the_ccdr_list_under_that_goal(self):
