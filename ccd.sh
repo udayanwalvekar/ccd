@@ -143,7 +143,7 @@ import fcntl, math, time, tty
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = '1.15.1'
+VERSION = '1.15.2'
 API = 'https://api.anthropic.com/v1/messages'
 PING = json.dumps({'model': 'claude-haiku-5-5', 'max_tokens': 1,
                    'system': "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1690,9 +1690,41 @@ def result_text(block):
     return ''
 
 
-OPENER = re.compile(r'^(?:\(ccd moved this chat [^)]*\) )?\(' + re.escape(LIGHT_MARK)
-                    + r' from chat [A-Za-z0-9_-]+, to save usage\.\) Open (\S+/old-chats/([A-Za-z0-9_-]+)\.start\.md) ')
+OPENING = (r'(?:\(ccd moved this chat .*?\) )?\(' + re.escape(LIGHT_MARK)  # (an account's name may hold a ")": Work ($200))
+           + r' from chat [A-Za-z0-9_-]+, to save usage\.\) Open (\S+/old-chats/([A-Za-z0-9_-]+)\.start\.md) ')
+OPENER = re.compile('^' + OPENING)
 MOVE_NOTE = '(ccd moved this chat '  # the note an older, whole-chat move sent as its first words: not his
+# A running /goal (30 Dec 2026): Claude Code brings it back only with --resume, so a fresh chat sets it again: the first
+# message is then "/goal <his goal>", an empty line, and the usual opener.
+GOAL_MAX = 4000  # characters Claude Code takes as a goal
+GOAL_COMMAND = re.compile(r'^<command-name>/goal</command-name>.*?<command-args>(.*)</command-args>$', re.S)
+GOAL_ON_PAGE = 'Everything under "## The goal" on the start page named below is done, and this chat shows it.'
+GOAL_HEAD = '## The goal (he set it with /goal; it was still running when the chat stopped)'
+GOAL_NOTE_END = " (ccd's note ends here: the goal is only what comes before it.)"
+GOAL_IDLE = ' Its /goal (on that page) is not running in this chat: tell me so, and that /goal sets it again.'
+
+
+def goal_apart(text):
+    """A goal as Claude Code has it -> (his goal, the opener ccd put after it, or '')."""
+    found = None
+    for found in re.finditer('\n\n' + OPENING, text):
+        pass
+    return (text[:found.start()], text[found.start() + 2:]) if found else (text, '')
+
+
+def page_goal(start):
+    """The goal that was running, from a start page, or None."""
+    with open(start) as f:  # only ccd's own part of the page: a summary or a message further down may quote one
+        top = re.split(r'^## (?:Where things stood at the last|His messages, in order)', f.read(), maxsplit=1, flags=re.M)[0]
+    return top.partition('\n' + GOAL_HEAD + '\n')[2].strip() or None
+
+
+def with_goal(goal, msg):
+    for words in (goal, GOAL_ON_PAGE):
+        whole = '%s\n\n%s%s' % (words, msg, GOAL_NOTE_END)
+        if len(whole) <= GOAL_MAX:
+            return '/goal ' + whole
+    return msg + GOAL_IDLE
 
 
 def his_words(d, m):
@@ -1733,7 +1765,7 @@ def save_old_chat(sid, path):
 
 def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp):
     his, tail, files, names, titles = [], [], [], {}, {}
-    summary = todos = earlier_start = cwd = None
+    summary = todos = earlier_start = cwd = goal = None
     first = last = None
     tail_len = 0
     opening = True  # the chat's first user line may be the opener of a fresh start (it began from a start page)
@@ -1763,7 +1795,11 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
             if not isinstance(d, dict) or d.get('isSidechain') or d.get('type') not in ('user', 'assistant', 'attachment'):
                 continue
             m = d.get('message') if isinstance(d.get('message'), dict) else {}
-            if d['type'] == 'attachment':  # only his words typed while Claude was busy
+            if d['type'] == 'attachment':  # only his words typed while Claude was busy, and his goal
+                a = d.get('attachment')
+                if isinstance(a, dict) and a.get('type') == 'goal_status' and isinstance(a.get('condition'), str):
+                    goal = None if a.get('met') or a.get('failed') else a['condition']
+                    continue
                 said = his_words(d, m)
                 if said is not None:
                     his.append('[%s] %s' % (clock(d), clip(said, HIS_EACH, 'cut, the whole message is in the earlier chat')))
@@ -1783,7 +1819,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                     continue
                 if opening and text.strip() and not d.get('isMeta'):
                     opening = False
-                    found = OPENER.match(text.strip())
+                    command = GOAL_COMMAND.match(text.strip())
+                    found = OPENER.match(goal_apart(command.group(1))[1] if command else text.strip())
                     if found and os.path.dirname(found.group(1)) == OLD_CHATS:
                         earlier_start = found.group(1)
                         out.write('\n· %s · ccd started this chat fresh from %s\n' % (clock(d), found.group(1)))
@@ -1822,6 +1859,10 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                 keep(piece)
     if first is None:
         return None
+    if goal:
+        goal = goal_apart(goal)[0].strip()
+        if goal == GOAL_ON_PAGE and earlier_start:
+            goal = page_goal(earlier_start)
     title = titles.get('custom-title') or titles.get('ai-title') or (his[0][his[0].find(']') + 2:] if his else sid)
     title = ' '.join(str(title).split())[:80]
     size = chat_tokens(path)
@@ -1865,6 +1906,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                                                          'older chats it carried on from)' if len(chain) > 1 else '')),
              'It began in %s.' % (cwd or '?'),
              RULE]
+    if goal:
+        parts.append(GOAL_HEAD + '\n' + goal)
     if summary:
         parts.append('## Where things stood at the last summary (written by Claude Code when the chat was compacted)\n'
                      + clip(summary, SUMMARY_CAP, 'summary cut; all of it is in the earlier chat'))
@@ -1912,6 +1955,7 @@ def light_start(sid, path, why, copy=False, extra=(), said=''):
         if not (light_on() and path and chat_tokens(path) >= LIGHT_MIN):
             return None
         saved = save_old_chat(sid, path)
+        goal = page_goal(saved[1]) if saved else None
     except Exception:
         return None
     if not saved:
@@ -1921,20 +1965,22 @@ def light_start(sid, path, why, copy=False, extra=(), said=''):
            'says where things stood, gives his messages and the end of that chat word for word, and says when to '
            'search the whole earlier chat, saved at %s. ' % (said, LIGHT_MARK, sid, start, record))
     if extra:
-        return msg + 'Then: ' + ' '.join(extra)
-    if why == 'picked':
-        return msg + 'Then tell me in two lines where things stand, and wait for me.'
-    if copy:
-        return msg + ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
-                      'switched off for that account). The first window is still open: background helpers, commands '
-                      'and timers started there belong to it and may still be running, so check (their output files, '
-                      'the running processes) before starting any of them again. If my last message was never '
-                      'answered, answer it now.')
-    return msg + ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
-                  'switched off for that account). If my last message was never answered, answer it now. Anything '
-                  'that was still running then (background helpers, background commands, timers) has ended: use the '
-                  'results that had come back, check on the rest, and restart only what had not finished or is still '
-                  'needed (a preview server, for example).')
+        msg += 'Then: ' + ' '.join(extra)
+    elif why == 'picked':  # a goal would start work at once
+        return msg + 'Then tell me in two lines where things stand, and wait for me.' + (GOAL_IDLE if goal else '')
+    elif copy:
+        msg += ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
+                'switched off for that account). The first window is still open: background helpers, commands '
+                'and timers started there belong to it and may still be running, so check (their output files, '
+                'the running processes) before starting any of them again. If my last message was never '
+                'answered, answer it now.')
+    else:
+        msg += ('Then carry on from where it stopped: its account could not go on (a usage limit, or Claude Code '
+                'switched off for that account). If my last message was never answered, answer it now. Anything '
+                'that was still running then (background helpers, background commands, timers) has ended: use the '
+                'results that had come back, check on the rest, and restart only what had not finished or is still '
+                'needed (a preview server, for example).')
+    return with_goal(goal, msg) if goal else msg
 
 
 # ---- the automatic move: ccd stays behind the chat and carries it over when it stops at a limit --------
