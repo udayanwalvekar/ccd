@@ -353,6 +353,28 @@ class Goals(LightMovesCase):
         self.assertIn('wait for me', msg)
         self.assertIn(ccd.GOAL_IDLE, msg)
 
+    def test_a_copy_leaves_the_goal_with_the_window_that_is_still_open(self):
+        text = a_chat() + goal('all tests pass', sentinel=True)
+        for extra in ([], ['go on']):
+            msg = self.start(text, copy=True, extra=extra)
+            self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))
+            self.assertTrue(msg.endswith(ccd.GOAL_IDLE))
+
+    def test_a_goal_claude_code_cleared_because_the_account_was_switched_off_is_set_again(self):
+        running, cleared = goal('all tests pass', sentinel=True), goal('all tests pass', met=True, sentinel=True)
+        off = line('assistant', [{'type': 'text', 'text': 'switched off'}], isApiErrorMessage=True, error=sorted(ccd.OFF)[0])
+        self.assertTrue(self.start(a_chat() + running + off + '\n' + cleared).startswith('/goal all tests pass\n\n'))
+        went_on = line('assistant', [{'type': 'text', 'text': 'on again'}])
+        msg = self.start(a_chat() + running + off + '\n' + went_on + '\n' + cleared)
+        self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # he cleared it himself, later
+
+    def test_a_home_folder_with_a_space_in_its_name_keeps_the_note_and_the_chain_right(self):
+        with mock.patch.object(ccd, 'OLD_CHATS', os.path.join(self.dir, 'my mac', 'old-chats')):
+            first = self.start(a_chat() + goal('all tests pass', sentinel=True), said=self.MOVED)
+            second = self.start(goal_chat(first), 'chat-2', said=self.MOVED)
+            self.assertEqual(second.count(ccd.LIGHT_MARK), 1)
+            self.assertIn('  - ' + os.path.join(ccd.OLD_CHATS, 'chat-1.md'), read(os.path.join(ccd.OLD_CHATS, 'chat-2.start.md')).split('## The goal')[0])
+
     def test_his_own_words_go_with_the_goal(self):
         text = a_chat() + goal('all tests pass', sentinel=True)
         msg = self.start(text, why='picked', extra=['just', 'summarise'])

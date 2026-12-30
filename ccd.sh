@@ -1703,7 +1703,7 @@ def result_text(block):
 
 
 OPENING = (r'(?:\(ccd moved this chat .*?\) )?\(' + re.escape(LIGHT_MARK)  # (an account's name may hold a ")": Work ($200))
-           + r' from chat [A-Za-z0-9_-]+, to save usage\.\) Open (\S+/old-chats/([A-Za-z0-9_-]+)\.start\.md) ')
+           + r' from chat [A-Za-z0-9_-]+, to save usage\.\) Open (.+?/old-chats/([A-Za-z0-9_-]+)\.start\.md) ')
 OPENER = re.compile('^' + OPENING)
 MOVE_NOTE = '(ccd moved this chat '  # the note an older, whole-chat move sent as its first words: not his
 # A running /goal (30 Dec 2026): Claude Code brings it back only with --resume, so a fresh chat sets it again: the first
@@ -1798,6 +1798,7 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
     his, tail, files, names, titles = [], [], [], {}, {}
     summary = todos = earlier_start = cwd = goal = None
     first = last = None
+    off = False  # the last line said the account was switched off: Claude Code then clears the goal by itself
     tail_len = 0
     opening = True  # the chat's first user line may be the opener of a fresh start (it began from a start page)
 
@@ -1829,7 +1830,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
             if d['type'] == 'attachment':  # only his words typed while Claude was busy, and his goal
                 a = goal_line(d)
                 if a:
-                    goal = None if a.get('met') or a.get('failed') else a['condition']
+                    if not (off and a.get('met') and a.get('sentinel')):
+                        goal = None if a.get('met') or a.get('failed') else a['condition']
                     continue
                 said = his_words(d, m)
                 if said is not None:
@@ -1838,6 +1840,7 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                     out.write(piece)
                     keep(piece)
                 continue
+            off = d['type'] == 'assistant' and bool(d.get('isApiErrorMessage')) and d.get('error') in OFF
             cwd = cwd or d.get('cwd')
             first, last = first or clock(d), clock(d) or last
             content = m.get('content')
@@ -2009,6 +2012,8 @@ def light_start(sid, path, why, copy=False, extra=(), said=''):
                 'that was still running then (background helpers, background commands, timers) has ended: use the '
                 'results that had come back, check on the rest, and restart only what had not finished or is still '
                 'needed (a preview server, for example).')
+    if copy and goal:
+        return msg + GOAL_IDLE  # the first window is still open and keeps the goal
     return with_goal(goal, msg) if goal else msg
 
 
