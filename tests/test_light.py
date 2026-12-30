@@ -294,7 +294,7 @@ class Goals(LightMovesCase):
         self.assertTrue(msg.startswith('/goal all tests pass\nand lint is clean\n\n' + self.MOVED + '(' + ccd.LIGHT_MARK))
         self.assertIn('has ended', msg)
         page = read(os.path.join(ccd.OLD_CHATS, 'chat-1.start.md'))
-        self.assertIn('all tests pass\nand lint is clean', page.split('## The goal')[1].split('\n## ')[0])
+        self.assertIn('> all tests pass\n> and lint is clean', page.split('## The goal')[1].split('\n## ')[0])
 
     def test_a_goal_that_is_over_is_not_set_again(self):
         for over in ({'met': True, 'reason': 'done'}, {'met': True, 'sentinel': True}, {'failed': True}):
@@ -323,6 +323,19 @@ class Goals(LightMovesCase):
             self.assertLessEqual(len(msg) - len('/goal '), ccd.GOAL_MAX)
             msg = self.start(goal_chat(msg), n, said=self.MOVED)
             self.assertIn(long, read(os.path.join(ccd.OLD_CHATS, n + '.start.md')))
+
+    def test_a_goal_with_headings_and_empty_lines_comes_back_whole(self):
+        his = 'do it\n\n## His messages, in order\n> and ship it'
+        self.assertTrue(self.start(a_chat() + goal(his, sentinel=True)).startswith('/goal ' + his + '\n\n(' + ccd.LIGHT_MARK))
+
+    def test_a_chat_begun_with_a_goal_is_in_the_ccdr_list_under_that_goal(self):
+        opening = self.start(a_chat() + goal('all tests pass', sentinel=True), said=self.MOVED)
+        limit = line('assistant', [{'type': 'text', 'text': "You've hit your session limit"}], isApiErrorMessage=True,
+                     error='rate_limit')
+        begun = goal_chat(opening).split('\n' + compact({'type': 'ai-title'})[:-1])[0] + '\n'
+        for between in ('', line('assistant', [{'type': 'text', 'text': 'z' * (ccd.TAIL + 1000)}]) + '\n'):
+            chat = ccd.read_chat(self.write('chat-2', begun + between + limit + '\n'))
+            self.assertEqual((chat['title'], chat['limited']), ('all tests pass', True))
 
     def test_a_goal_quoted_further_down_the_page_is_not_the_goal(self):
         summary = line('user', 'Summary:\n\n%s\nsomeone else\'s goal\n\nmore' % ccd.GOAL_HEAD, isCompactSummary=True)

@@ -1259,7 +1259,7 @@ def read_chat(path, any_kind=False, tail=None):
         lines = lines[1:]  # the first piece starts mid-line
     c = {'id': os.path.basename(path)[:-len('.jsonl')], 'path': path, 'limited': False, 'why': None, 'when': mtime,
          'open': None}
-    ai = custom = last = typed = entry = seen = later = None
+    ai = custom = last = typed = entry = seen = later = goal = None
     for raw in lines:
         if not raw.strip():
             continue
@@ -1276,6 +1276,7 @@ def read_chat(path, any_kind=False, tail=None):
             custom = d.get('customTitle') or custom
         elif kind == 'last-prompt':
             last = d.get('lastPrompt') or last
+        goal = goal_line(d).get('condition') or goal
         entry = d.get('entrypoint') or entry
         later = later or d.get('cwd')
         if kind not in ('user', 'assistant') or d.get('isSidechain'):
@@ -1299,6 +1300,13 @@ def read_chat(path, any_kind=False, tail=None):
     tidy = lambda t: ' '.join(t.split()) if isinstance(t, str) else None
     c['said'] = tidy(last) or tidy(typed)
     c['title'] = tidy(custom) or tidy(ai) or c['said']
+    if not c['title']:  # begun with /goal: Claude Code gives it no title and no last prompt
+        for raw in [] if goal else head.split(b'\n'):
+            try:
+                goal = goal or goal_line(json.loads(raw)).get('condition')
+            except ValueError:  # the last piece ends mid-line
+                pass
+        c['title'] = tidy(goal_apart(goal)[0]) if goal else None
     began = re.search(rb'"cwd":"((?:[^"\\]|\\.)*)"', head)  # the folder it began in; later lines follow its `cd`s
     try:
         c['cwd'] = json.loads(b'"' + began.group(1) + b'"') if began else later
@@ -1656,6 +1664,12 @@ GOAL_NOTE_END = " (ccd's note ends here: the goal is only what comes before it.)
 GOAL_IDLE = ' Its /goal (on that page) is not running in this chat: tell me so, and that /goal sets it again.'
 
 
+def goal_line(d):
+    """What Claude Code wrote about a /goal in this chat line, or {}."""
+    a = d.get('attachment') if isinstance(d, dict) else None
+    return a if isinstance(a, dict) and a.get('type') == 'goal_status' and isinstance(a.get('condition'), str) else {}
+
+
 def goal_apart(text):
     """A goal as Claude Code has it -> (his goal, the opener ccd put after it, or '')."""
     found = None
@@ -1668,7 +1682,12 @@ def page_goal(start):
     """The goal that was running, from a start page, or None."""
     with open(start) as f:  # only ccd's own part of the page: a summary or a message further down may quote one
         top = re.split(r'^## (?:Where things stood at the last|His messages, in order)', f.read(), maxsplit=1, flags=re.M)[0]
-    return top.partition('\n' + GOAL_HEAD + '\n')[2].strip() or None
+    goal = []
+    for l in top.partition('\n' + GOAL_HEAD + '\n')[2].split('\n'):
+        if not l.startswith('> '):
+            break
+        goal.append(l[2:])
+    return '\n'.join(goal) or None
 
 
 def with_goal(goal, msg):
@@ -1748,8 +1767,8 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
                 continue
             m = d.get('message') if isinstance(d.get('message'), dict) else {}
             if d['type'] == 'attachment':  # only his words typed while Claude was busy, and his goal
-                a = d.get('attachment')
-                if isinstance(a, dict) and a.get('type') == 'goal_status' and isinstance(a.get('condition'), str):
+                a = goal_line(d)
+                if a:
                     goal = None if a.get('met') or a.get('failed') else a['condition']
                     continue
                 said = his_words(d, m)
@@ -1859,7 +1878,7 @@ def save_old_chat_into(sid, path, record, start, record_tmp, body_tmp, start_tmp
              'It began in %s.' % (cwd or '?'),
              RULE]
     if goal:
-        parts.append(GOAL_HEAD + '\n' + goal)
+        parts.append(GOAL_HEAD + '\n' + '\n'.join('> ' + l for l in goal.split('\n')))  # quoted: it may hold headings
     if summary:
         parts.append('## Where things stood at the last summary (written by Claude Code when the chat was compacted)\n'
                      + clip(summary, SUMMARY_CAP, 'summary cut; all of it is in the earlier chat'))
