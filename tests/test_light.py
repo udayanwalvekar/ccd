@@ -70,7 +70,7 @@ def a_chat(usage=BIG, first=None):
     return '\n'.join(rows) + '\n'
 
 
-class LightMoves(unittest.TestCase):
+class LightMovesCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -89,6 +89,8 @@ class LightMoves(unittest.TestCase):
             f.write(text if text is not None else a_chat())
         return path
 
+
+class LightMoves(LightMovesCase):
     def test_the_whole_chat_is_saved_as_plain_words_without_thinking_or_helpers(self):
         record, start, title = ccd.save_old_chat('chat-1', self.write())
         rec = read(record)
@@ -264,6 +266,130 @@ class LightMoves(unittest.TestCase):
             line('user', [{'type': 'tool_result', 'tool_use_id': 'h1', 'content': 'finding ' * 500}]) + '\n'
         record, _, _ = ccd.save_old_chat('chat-1', self.write(text=text))
         self.assertGreater(read(record).count('finding'), 450)
+
+
+def goal(condition, **extra):
+    return compact({'parentUuid': None, 'isSidechain': False, 'type': 'attachment', 'timestamp': '2026-12-30T09:00:00Z',
+                    'attachment': dict({'type': 'goal_status', 'met': False, 'condition': condition}, **extra)}) + '\n'
+
+
+def goal_chat(opening):
+    """A chat whose first message was a /goal, as Claude Code 2.1.358 writes it."""
+    said = opening[len('/goal '):]
+    command = ('<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n'
+               '            <command-args>%s</command-args>' % said)
+    return goal(said, sentinel=True) + line('user', command) + '\n' + a_chat().replace('Book the 4th', 'Now book the 5th')
+
+
+class Goals(LightMovesCase):
+    """A fresh start sets the old chat's running /goal again; Claude Code only brings it back with --resume."""
+    MOVED = '(ccd moved this chat from Work ($100) to Dash ($200) at 08:40, because the first reached its usage limit.) '
+
+    def start(self, text, sid='chat-1', why='limit', **kw):
+        return ccd.light_start(sid, self.write(sid, text), why, **kw)
+
+    def test_a_running_goal_is_set_again_with_the_start_message_after_it(self):
+        msg = self.start(a_chat() + goal('all tests pass\nand lint is clean', sentinel=True)
+                         + goal('all tests pass\nand lint is clean', reason='lint fails'), said=self.MOVED)
+        self.assertTrue(msg.startswith('/goal all tests pass\nand lint is clean\n\n' + self.MOVED + '(' + ccd.LIGHT_MARK))
+        self.assertIn('has ended', msg)
+        page = read(os.path.join(ccd.OLD_CHATS, 'chat-1.start.md'))
+        self.assertIn('> all tests pass\n> and lint is clean', page.split('## The goal')[1].split('\n## ')[0])
+
+    def test_a_goal_that_is_over_is_not_set_again(self):
+        for over in ({'met': True, 'reason': 'done'}, {'met': True, 'sentinel': True}, {'failed': True}):
+            msg = self.start(a_chat() + goal('all tests pass', sentinel=True) + goal('all tests pass', **over))
+            self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK), over)
+            self.assertNotIn('## The goal', read(os.path.join(ccd.OLD_CHATS, 'chat-1.start.md')))
+
+    def test_a_newer_goal_replaces_an_older_one(self):
+        msg = self.start(a_chat() + goal('old one') + goal('old one', met=True) + goal('new one', sentinel=True))
+        self.assertTrue(msg.startswith('/goal new one\n\n'))
+
+    def test_a_goal_survives_a_second_move_without_growing_and_the_chain_holds(self):
+        first = self.start(a_chat() + goal('all tests pass', sentinel=True), said=self.MOVED)
+        second = self.start(goal_chat(first), 'chat-2', said=self.MOVED)
+        self.assertTrue(second.startswith('/goal all tests pass\n\n' + self.MOVED))
+        self.assertEqual(second.count(ccd.LIGHT_MARK), 1)
+        page = read(os.path.join(ccd.OLD_CHATS, 'chat-2.start.md'))
+        self.assertIn('  - ' + os.path.join(ccd.OLD_CHATS, 'chat-1.md'), page)
+        self.assertIn('Book the 4th floor studio for Friday', page)
+
+    def test_a_goal_too_long_to_share_the_message_is_pointed_to_and_kept_across_moves(self):
+        long = 'every row is ticked ' * 190 + 'THE END'
+        msg = self.start(a_chat() + goal(long, sentinel=True), said=self.MOVED)
+        for n in ('chat-2', 'chat-3'):
+            self.assertTrue(msg.startswith('/goal ' + ccd.GOAL_ON_PAGE + '\n\n'))
+            self.assertLessEqual(len(msg) - len('/goal '), ccd.GOAL_MAX)
+            self.assertEqual(ccd.read_chat(self.write('listed', goal_chat(msg).split('{"type":"ai-title"')[0]))['title'], long)
+            msg = self.start(goal_chat(msg), n, said=self.MOVED)
+            self.assertIn(long, read(os.path.join(ccd.OLD_CHATS, n + '.start.md')))
+
+    def test_a_goal_with_headings_and_empty_lines_comes_back_whole(self):
+        his = 'do it\n\n## His messages, in order\n> and\rship it'
+        self.assertTrue(self.start(a_chat() + goal(his, sentinel=True)).startswith('/goal ' + his + '\n\n(' + ccd.LIGHT_MARK))
+
+    def test_a_chat_begun_with_a_goal_is_in_the_ccdr_list_under_that_goal(self):
+        opening = self.start(a_chat() + goal('all tests pass', sentinel=True), said=self.MOVED)
+        limit = line('assistant', [{'type': 'text', 'text': "You've hit your session limit"}], isApiErrorMessage=True,
+                     error='rate_limit')
+        begun = goal_chat(opening).split('\n' + compact({'type': 'ai-title'})[:-1])[0] + '\n'
+        for between in ('', line('assistant', [{'type': 'text', 'text': 'z' * (ccd.TAIL + 1000)}]) + '\n'):
+            chat = ccd.read_chat(self.write('chat-2', begun + between + limit + '\n'))
+            self.assertEqual((chat['title'], chat['limited']), ('all tests pass', True))
+
+    def test_a_goal_quoted_further_down_the_page_is_not_the_goal(self):
+        summary = line('user', 'Summary:\n\n%s\nsomeone else\'s goal\n\nmore' % ccd.GOAL_HEAD, isCompactSummary=True)
+        self.assertTrue(self.start(a_chat() + summary + '\n').startswith('(' + ccd.LIGHT_MARK))
+
+    def test_a_goal_page_that_is_gone_reopens_the_whole_chat(self):
+        msg = self.start(a_chat() + goal('g ' * 1900 + 'end', sentinel=True))
+        os.unlink(os.path.join(ccd.OLD_CHATS, 'chat-1.start.md'))
+        self.assertIsNone(self.start(goal_chat(msg), 'chat-2'))
+
+    def test_a_chat_he_only_looks_at_waits_and_says_its_goal_is_not_running(self):
+        msg = self.start(a_chat() + goal('all tests pass', sentinel=True), why='picked')
+        self.assertFalse(msg.startswith('/goal'))
+        self.assertIn('wait for me', msg)
+        self.assertIn(ccd.GOAL_IDLE, msg)
+
+    def test_a_copy_leaves_the_goal_with_the_window_that_is_still_open(self):
+        text = a_chat() + goal('all tests pass', sentinel=True)
+        for extra in ([], ['go on']):
+            msg = self.start(text, copy=True, extra=extra)
+            self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))
+            self.assertTrue(msg.endswith(ccd.GOAL_IDLE))
+
+    def test_a_goal_claude_code_cleared_because_the_account_was_switched_off_is_set_again(self):
+        running, cleared = goal('all tests pass', sentinel=True), goal('all tests pass', met=True, sentinel=True)
+        off = line('assistant', [{'type': 'text', 'text': 'switched off'}], isApiErrorMessage=True, error=sorted(ccd.OFF)[0])
+        self.assertTrue(self.start(a_chat() + running + off + '\n' + cleared).startswith('/goal all tests pass\n\n'))
+        went_on = line('assistant', [{'type': 'text', 'text': 'on again'}])
+        msg = self.start(a_chat() + running + off + '\n' + went_on + '\n' + cleared)
+        self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # he cleared it himself, later
+        msg = self.start(a_chat() + running + off + '\n' + cleared + went_on + '\n')
+        self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # the chat went on without it
+
+    def test_a_home_folder_with_a_space_in_its_name_keeps_the_note_and_the_chain_right(self):
+        with mock.patch.object(ccd, 'OLD_CHATS', os.path.join(self.dir, 'my mac', 'old-chats')):
+            first = self.start(a_chat() + goal('all tests pass', sentinel=True), said=self.MOVED)
+            second = self.start(goal_chat(first), 'chat-2', said=self.MOVED)
+            self.assertEqual(second.count(ccd.LIGHT_MARK), 1)
+            self.assertIn('  - ' + os.path.join(ccd.OLD_CHATS, 'chat-1.md'), read(os.path.join(ccd.OLD_CHATS, 'chat-2.start.md')).split('## The goal')[0])
+
+    def test_his_own_words_go_with_the_goal(self):
+        text = a_chat() + goal('all tests pass', sentinel=True)
+        msg = self.start(text, why='picked', extra=['just', 'summarise'])
+        self.assertTrue(msg.startswith('/goal all tests pass\n\n'))
+        self.assertIn('Then: just summarise', msg)
+        msg = self.start(text, extra=['w' * 4000])
+        self.assertTrue(msg.startswith('(' + ccd.LIGHT_MARK))  # no room for both: his words go, the goal is named
+        self.assertIn(ccd.GOAL_IDLE, msg)
+
+    def test_a_chat_moved_between_accounts_with_a_plan_in_their_name_points_back(self):
+        first = self.start(a_chat(), said=self.MOVED)
+        self.start(a_chat(first=first), 'chat-2')
+        self.assertIn('  - ' + os.path.join(ccd.OLD_CHATS, 'chat-1.md'), read(os.path.join(ccd.OLD_CHATS, 'chat-2.start.md')))
 
 
 class MoveWiring(unittest.TestCase):
